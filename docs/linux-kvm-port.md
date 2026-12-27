@@ -1,0 +1,86 @@
+# Propolis Linux/KVM Port: Architecture & Design Decisions
+
+This is a living document tracking the architectural design, tradeoffs, and implementation decisions made while porting Oxide's Propolis VMM from illumos/bhyve to Linux/KVM (`x86_64`).
+
+---
+
+## Goals & Guiding Principles
+
+1. **Preserve illumos/bhyve compatibility**: All Linux/KVM support is introduced behind clean `#[cfg(target_os = "linux")]` / `#[cfg(target_os = "illumos")]` boundaries (or platform-specific submodules) so upstream illumos/bhyve support remains intact.
+2. **Preserve Propolis public APIs & device emulation**: Keep Propolis's existing `Machine`, `VmmHdl`, `PhysMap`/`Mapping`/`SubMapping`, `Vcpu`, `VmExit`/`VmEntry`, `PioBus`, `MmioBus`, `IntrPin`, `Lifecycle`, and `Migrate*` traits intact so `propolis-standalone`, `propolis-server`, `propolis-cli`, and all emulated devices (i440fx, PIIX3, UART 16550, PS/2, NVMe, VirtIO-block, VirtIO-vsock, VirtIO-net, fw_cfg, ramfb, pvpanic, Hyper-V enlightenments) work seamlessly.
+3. **Zero unnecessary external dependencies**: Implement `crates/kvm-api` directly against the Linux x86_64 KVM ioctl ABI using only `libc`, keeping offline builds fast and dependency graphs minimal, while validating all struct sizes/offsets against `/usr/include/linux/kvm.h` and `/usr/include/asm/kvm.h`.
+4. **Real end-to-end verification on `/dev/kvm`**: Beyond unit tests, validate by booting real x86_64 guest payloads (real mode, protected mode, long mode, SMP, interrupts, devices, snapshot/restore, and Linux kernel / firmware boot) directly on `/dev/kvm`.
+
+---
+
+## Decision Log
+
+### D1: Dedicated `crates/kvm-api` Crate
+- **Context**: Propolis isolates illumos bhyve ioctls in `crates/bhyve-api` (+ `crates/bhyve-api/sys`). We need Linux x86_64 KVM ioctls and structs.
+- **Options considered**:
+  1. Depend on `rust-vmm`'s `kvm-ioctls` + `kvm-bindings` from crates.io.
+  2. Write a clean internal `crates/kvm-api` crate mirroring `crates/bhyve-api`.
+- **Decision**: Option 2 (`crates/kvm-api`).
+- **Tradeoffs**:
+  - *Pros*: Zero new external crate dependencies; exact control over ioctls we need (including `KVM_CAP_X86_USER_SPACE_MSR`, `KVM_X86_SET_MSR_FILTER`, `KVM_CLEAR_DIRTY_LOG`, `KVM_GET_SREGS2`, `KVM_SIGNAL_MSI`, `KVM_CAP_X2APIC_API`); clean MPL-2.0 ownership; mirrors `crates/bhyve-api` layout.
+  - *Cons*: We maintain the x86_64 ABI struct definitions ourselves. Mitigated by unit tests verifying struct sizes/layouts and live `/dev/kvm` tests.
+
+### D2: Guest Physical Memory via `memfd_create` + Dual `mmap`
+- **Context**: In bhyve, the kernel allocates memsegs (`VM_ALLOC_MEMSEG`) and maps them into the VM; userspace calls `mmap()` on `/dev/vmm/<name>` twice: once at GPA with guest protections (`map_guest`, e.g., `PROT_READ` for ROM) and once at `devmem_offset` with `PROT_READ | PROT_WRITE` (`map_seg`, used by `populate_rom` and `direct_writable_region_by_name`).
+- **Decision**: On Linux, back each memory segment with an anonymous `memfd_create(MFD_CLOEXEC)` fd sized with `ftruncate()`. `mmap` it twice:
+  - `map_seg`: `MAP_SHARED` with `PROT_READ | PROT_WRITE` (passed as `userspace_addr` to `KVM_SET_USER_MEMORY_REGION`).
+  - `map_guest`: `MAP_SHARED` with `prot.intersection(Prot::RW)` (`PROT_READ` for ROM, `PROT_READ | PROT_WRITE` for DRAM).
+- **Tradeoffs**:
+  - *Pros*: Preserves Propolis's exact `Mapping`/`SubMapping` protection invariants and dual-mapping model with zero compromises; ROM is read-only to both the guest (`KVM_MEM_READONLY`) and `map_guest` while remaining writable during setup via `map_seg`; anonymous RAM leaves no temp files on disk.
+  - *Cons*: Slightly higher virtual address space usage (2x VMA mappings per segment, sharing the exact same physical pages). Negligible on 64-bit hosts.
+
+### D3: KVM TSS & Identity Map Address Placement
+- **Context**: Intel VT-x requires `KVM_SET_TSS_ADDR` (3 pages) and `KVM_SET_IDENTITY_MAP_ADDR` (1 page) in a GPA range not occupied by RAM, ROM, or active MMIO.
+- **Decision**: Place TSS at `0xfeff_b000` (3 pages: `0xfeff_b000..0xfeff_e000`) and Identity Map at `0xfeff_e000` (1 page: `0xfeff_e000..0xfeff_f000`).
+- **Rationale**: Propolis's memory map uses `0x0..0xc000_0000` (lowmem), `0xc000_0000..0xe000_0000` (dev32), `0xe000_0000..0xf000_0000` (pcicfg), `0xf000_0000..0xfeef_ffff` (PCI MMIO32 window), `0xfec0_0000` (IOAPIC), `0xfed0_0000` (HPET), `0xfee0_0000` (LAPIC), and `0xff00_0000..0x1_0000_0000` (up to 16 MiB bootrom). `0xfeff_b000..0xfeff_f000` sits cleanly in the gap between LAPIC (`0xfee0_0000`) and `0xff00_0000`, avoiding conflicts even with 4 MiB or 16 MiB OVMF images.
+
+### D4: In-Kernel vs Userspace Legacy Chipset Devices
+- **Context**: bhyve emulates PIC, IOAPIC, LAPIC, PIT, RTC, ACPI PM Timer, and HPET in-kernel. KVM's `KVM_CREATE_IRQCHIP` + `KVM_CREATE_PIT2` only provides PIC, IOAPIC, LAPIC, and PIT (+ port `0x61` speaker dummy).
+- **Decision**:
+  - **In-kernel (KVM)**: 8259A PIC (`BhyveAtPic`), IOAPIC (`BhyveIoApic`), LAPIC (`Vcpu` LAPIC), 8254 PIT (`BhyveAtPit`). State export/import translates between KVM structs (`kvm_irqchip`, `kvm_lapic_state`, `kvm_pit_state2`) and Propolis migration schemas (`AtPicV1`, `IoApicV1`, `LapicV1`, `AtPitV1`).
+  - **Userspace (Linux/KVM)**:
+    - **MC146818 CMOS/RTC** (ports `0x70`/`0x71`): Hosted in `VmmHdl` so `hdl.rtc_write`/`rtc_read`/`rtc_settime` work transparently, and registered on `bus_pio` by `Piix3Lpc::attach()`. Full BCD/binary time registers, status regs A-D, CMOS NVRAM (required by OVMF for memory sizing), and `BhyveRtcV2` migration.
+    - **ACPI PM Timer** (3.579545 MHz, port `0xb008`): Hosted in `VmmHdl` / served directly by `Piix3PM::pmreg_read(PmReg::PmTmr)` on Linux, honoring `pause()`/`resume()` and `PmTimerV1` migration.
+    - **HPET** (MMIO `0xfed0_0000`, 10 MHz, 8 timers): Hosted in `VmmHdl` and registered on `bus_mmio` during `Machine` finalization on Linux, supporting counter/comparator registers and `HpetV1` migration.
+
+### D5: Dirty Page Tracking & Re-Dirtying Support on KVM
+- **Context**: `propolis-server` live migration uses `VmmHdl::track_dirty_pages(start_gpa, bitmap)` (fetch-and-clear arbitrary GPA range) and optionally `VmmHdl::set_dirty_pages(start_gpa, bitmap)` (re-dirty pages after a failed migration).
+- **Decision**: Enable `KVM_MEM_LOG_DIRTY_PAGES` on DRAM slots when `CreateOpts.track_dirty` is set. Maintain a per-slot cached dirty bitmap in `VmmHdl`.
+  - `track_dirty_pages()` fetches `KVM_GET_DIRTY_LOG` for overlapping slots, ORs into the cache, then extracts and clears the requested `[start_gpa, end_gpa)` bits.
+  - `set_dirty_pages()` ORs the provided bits back into the per-slot cache, enabling `can_npt_operate() == true` and preserving full failed-migration correctness.
+
+### D6: vCPU Barrier / Kick Mechanism (`Vcpu::barrier`)
+- **Context**: Propolis calls `vcpu.barrier()` from another thread to force a vCPU blocked in `VM_RUN` (including in `HLT`) to exit immediately with `VmExitKind::Bogus`.
+- **Decision**: Use a dedicated real-time signal (`SIGRTMIN + 0`) installed without `SA_RESTART`, combined with `kvm_run.immediate_exit` and an atomic `kick_pending` flag + `running_tid` (`pthread_t`).
+  - `barrier()` sets `kick_pending = true`, sets `kvm_run.immediate_exit = 1`, and sends `pthread_kill(tid, sig)` if a thread is in `run()`.
+  - `run()` records `pthread_self()`, checks `kick_pending || exit_when_consistent` to set `immediate_exit`, runs `KVM_RUN`, and maps `EINTR` to `VmExitKind::Bogus`.
+  - Avoids lost-wakeup races between `barrier()` and `KVM_RUN` entry.
+
+### D7: Multi-Count PIO (`REP INS` / `REP OUTS`) & MSR Exit Protocol
+- **Context**: KVM delivers `REP INS`/`REP OUTS` as a single `KVM_EXIT_IO` with `count > 1` (e.g., OVMF fw_cfg transfers), whereas Propolis's `VmExitKind::Inout` represents a single transfer. KVM's `KVM_EXIT_X86_RDMSR`/`WRMSR` expects results in `kvm_run.msr.data` and `#GP` via `kvm_run.msr.error = 1`.
+- **Decision**:
+  - Track `PendingIo` in `KvmVcpu` to step through `0..count` elements across successive `VmEntry::InoutFulfill` calls before re-entering `KVM_RUN`.
+  - Track `PendingMsr` in `KvmVcpu`: intercept `set_reg(RAX/RDX)` and `inject_gp()` during MSR exit handling to populate `kvm_run.msr.data` and `kvm_run.msr.error` before re-entering `KVM_RUN`.
+
+### D8: Linux Supporting Subsystems
+- **`crates/pbind`**: Implement `bind_lwp()` using `sched_setaffinity` / `sched_getaffinity` on Linux.
+- **`crates/cpuid-utils`**: Implement `query_complete()` on Linux using `/dev/kvm` (`KVM_GET_SUPPORTED_CPUID`), falling back to host `cpuid` if requested.
+- **`lib/propolis/src/vsock/poller_linux.rs`**: Implement a real Linux `epoll` + `eventfd` vsock poller replacing `poller_stub.rs` on Linux so VirtIO-vsock works natively.
+- **`lib/propolis/src/hw/virtio/tap.rs`**: Add `PciVirtioTap` VirtIO-net device backed by Linux `/dev/net/tun` (`IFF_TAP | IFF_NO_PI`), wired into `propolis-standalone` as `"pci-virtio-tap"`.
+
+---
+
+## Implementation Progress
+
+- [x] Step 1: `crates/kvm-api` crate with full x86_64 bindings & ABI tests
+- [ ] Step 2: KVM backend in `lib/propolis/src/vmm/` (hdl, mem, machine, time)
+- [ ] Step 3: KVM backend in `lib/propolis/src/vcpu.rs` & `exits.rs` (execution, regs, CPUID, migration)
+- [ ] Step 4: Userspace RTC, PM timer, HPET & KVM in-kernel PIC/IOAPIC/PIT state migration
+- [ ] Step 5: Linux `pbind` (done), `cpuid-utils`, `vsock` epoll poller, and `virtio-tap`
+- [ ] Step 6: `propolis-standalone` and `propolis-server` Linux KVM integration
+- [ ] Step 7: End-to-end verification (unit tests, real KVM guest boots, SMP, devices, snapshots)
