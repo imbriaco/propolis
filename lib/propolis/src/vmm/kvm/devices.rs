@@ -552,7 +552,15 @@ impl KvmHpet {
     }
 
     pub(crate) fn export(&self, boot_hrtime: i64) -> hpet::migrate::HpetV1 {
-        let count_now = self.current_counter();
+        let now = self.paused_at_ns.unwrap_or_else(host_monotonic_ns);
+        let (count_base, time_base_ns) = if self.config & HPET_CFG_ENABLE != 0 {
+            let elapsed_ns =
+                now.saturating_sub(self.time_base_ns).max(0) as u128;
+            let ticks = (elapsed_ns * u128::from(HPET_FREQ_HZ)) / NS_PER_SEC;
+            (self.count_base.wrapping_add(ticks as u64), now)
+        } else {
+            (self.count_base, self.time_base_ns)
+        };
         let timers = self.timers.map(|t| hpet::migrate::HpetTimerV1 {
             config: t.config,
             msi: t.msi,
@@ -563,8 +571,8 @@ impl KvmHpet {
         hpet::migrate::HpetV1 {
             config: self.config,
             isr: self.isr,
-            count_base: count_now as u32,
-            time_base: self.time_base_ns.saturating_sub(boot_hrtime),
+            count_base: count_base as u32,
+            time_base: time_base_ns.saturating_sub(boot_hrtime),
             timers,
         }
     }

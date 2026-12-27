@@ -89,6 +89,7 @@ pub(crate) struct KvmVcpu {
     initial_lapic: kvm_lapic_state,
     activated: AtomicBool,
     kick_pending: AtomicBool,
+    nmi_pending: AtomicBool,
     running_tid: AtomicU64,
     pending_io: Mutex<Option<PendingIo>>,
     pending_msr: Mutex<Option<PendingMsr>>,
@@ -113,6 +114,7 @@ impl KvmVcpu {
             initial_lapic,
             activated: AtomicBool::new(false),
             kick_pending: AtomicBool::new(false),
+            nmi_pending: AtomicBool::new(false),
             running_tid: AtomicU64::new(0),
             pending_io: Mutex::new(None),
             pending_msr: Mutex::new(None),
@@ -133,6 +135,7 @@ impl KvmVcpu {
     pub(crate) fn reboot_state(&self) -> Result<()> {
         *self.pending_io.lock().unwrap() = None;
         *self.pending_msr.lock().unwrap() = None;
+        self.nmi_pending.store(false, Ordering::SeqCst);
 
         let regs = kvm_regs {
             rdx: 0x600,
@@ -325,11 +328,15 @@ impl KvmVcpu {
             }
         }
 
-        // Record our thread ID before checking kick_pending so a concurrent
-        // barrier() either sets kick_pending before we read it or observes our
-        // non-zero tid and sends the kick signal.
+        // Record our thread ID before checking pending NMI/kick flags so a
+        // concurrent inject_nmi() or barrier() either sets the flag before we
+        // read it or observes our non-zero tid and wakes us with kick_signal().
         let self_tid = unsafe { libc::pthread_self() as u64 };
         self.running_tid.store(self_tid, Ordering::SeqCst);
+
+        if self.nmi_pending.swap(false, Ordering::SeqCst) {
+            self.fd.nmi()?;
+        }
 
         let kicked = self.kick_pending.swap(false, Ordering::SeqCst);
         if kicked || exit_when_consistent {
@@ -1037,7 +1044,19 @@ impl KvmVcpu {
     }
 
     pub(crate) fn inject_nmi(&self) -> Result<()> {
-        self.fd.nmi()
+        // Defer KVM_NMI to the vCPU's own thread: KVM_NMI acquires vcpu->mutex
+        // in the kernel, which is held continuously while KVM_RUN is active
+        // (e.g. parked in HLT), so invoking it from another thread deadlocks.
+        self.nmi_pending.store(true, Ordering::SeqCst);
+        let tid = self.running_tid.load(Ordering::SeqCst);
+        if tid != 0 {
+            self.fd.set_immediate_exit(1);
+            let sig = kick_signal();
+            unsafe {
+                libc::pthread_kill(tid as libc::pthread_t, sig);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn inject_gp(&self) -> Result<()> {

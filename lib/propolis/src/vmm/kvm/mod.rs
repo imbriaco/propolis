@@ -385,12 +385,15 @@ impl KvmVm {
     pub(crate) fn lapic_msi(&self, addr: u64, msg: u64) -> Result<()> {
         // Support both standard 8-bit xAPIC destination IDs and 15-bit
         // extended destination IDs (bits 11:5 of address_lo -> bits 14:8 of
-        // dest ID, mapped to address_hi[7:0] when KVM_CAP_X2APIC_API is active).
-        let addr_lo = addr as u32;
+        // dest ID). With KVM_CAP_X2APIC_API (USE_32BIT_IDS), Linux KVM computes
+        // dest_id = ((address_lo >> 12) & 0xff) | (address_hi & 0xffff_ff00)
+        // and rejects non-zero bits in address_hi[7:0] with -EINVAL.
+        let mut addr_lo = addr as u32;
         let mut addr_hi = (addr >> 32) as u32;
         let ext_dest = (addr_lo >> 5) & 0x7f;
         if addr_hi == 0 && ext_dest != 0 {
-            addr_hi = ext_dest;
+            addr_hi = ext_dest << 8;
+            addr_lo &= !(0x7f << 5);
         }
         let msi = kvm_msi {
             address_lo: addr_lo,
