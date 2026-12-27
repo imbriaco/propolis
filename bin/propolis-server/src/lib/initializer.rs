@@ -77,6 +77,12 @@ pub enum MachineInitError {
     BootromNotAligned { path: String, length: u64, align: u64 },
 
     #[error(
+        "bootrom {path:?} length {length:#x} must be non-zero and at most \
+         {max:#x}"
+    )]
+    BootromInvalidSize { path: String, length: u64, max: usize },
+
+    #[error(
         "bootrom read truncated: expected {rom_len} bytes, read {nread} bytes"
     )]
     BootromReadTruncated { rom_len: usize, nread: usize },
@@ -124,8 +130,46 @@ pub enum MachineInitError {
     SoftNpuP9Missing,
 }
 
-/// Arbitrary ROM limit for now
+/// Minimum bootrom region size (2 MiB); larger ROM images expand the region up
+/// to [`MAX_BOOTROM_SIZE`] so both 2 MiB Oxide OVMF and 4 MiB Linux OVMF images
+/// work without changing the memory map for 2 MiB images.
 const MAX_ROM_SIZE: usize = 0x20_0000;
+
+/// Maximum supported bootrom image size (16 MiB, matching SMBIOS Type 0 limits
+/// and sitting cleanly above the LAPIC/KVM TSS GPA range).
+const MAX_BOOTROM_SIZE: usize = 16 * MB;
+
+pub fn open_bootrom(
+    path: &std::path::Path,
+) -> Result<(File, usize), MachineInitError> {
+    let fp = File::open(path)
+        .with_context(|| format!("failed to open bootrom {path:?}"))?;
+    let len = fp
+        .metadata()
+        .with_context(|| {
+            format!("failed to query metadata for bootrom {path:?}")
+        })?
+        .len();
+    if len == 0 || len > MAX_BOOTROM_SIZE as u64 {
+        Err(MachineInitError::BootromInvalidSize {
+            path: path.to_string_lossy().to_string(),
+            length: len,
+            max: MAX_BOOTROM_SIZE,
+        })
+    } else if !len.is_multiple_of(PAGE_SIZE as u64) {
+        Err(MachineInitError::BootromNotAligned {
+            path: path.to_string_lossy().to_string(),
+            length: len,
+            align: PAGE_SIZE as u64,
+        })
+    } else {
+        Ok((fp, len as usize))
+    }
+}
+
+pub fn bootrom_region_size(rom_len: usize) -> usize {
+    rom_len.max(MAX_ROM_SIZE)
+}
 
 /// End address of the 32-bit PCI MMIO window.
 ///
@@ -146,6 +190,7 @@ fn get_spec_guest_ram_limits(spec: &Spec) -> (usize, usize) {
 pub fn build_instance(
     name: &str,
     spec: &Spec,
+    rom_region_size: usize,
     use_reservoir: bool,
     guest_hv_interface: Arc<dyn Enlightenment>,
     _log: slog::Logger,
@@ -164,7 +209,11 @@ pub fn build_instance(
         .guest_hypervisor_interface(guest_hv_interface)
         .add_mem_region(0, lowmem, "lowmem")
         .context("failed to add low memory region")?
-        .add_rom_region(0x1_0000_0000 - MAX_ROM_SIZE, MAX_ROM_SIZE, "bootrom")
+        .add_rom_region(
+            0x1_0000_0000 - rom_region_size,
+            rom_region_size,
+            "bootrom",
+        )
         .context("failed to add bootrom region")?
         .add_mmio_region(0xc000_0000_usize, 0x2000_0000_usize, "dev32")
         .context("failed to add low device MMIO region")?
@@ -234,45 +283,25 @@ pub struct MachineInitializer<'a> {
 impl MachineInitializer<'_> {
     pub fn initialize_rom(
         &mut self,
+        romfp: &File,
+        rom_len: usize,
         path: &std::path::Path,
     ) -> Result<(), MachineInitError> {
-        fn open_bootrom(
-            path: &std::path::Path,
-        ) -> Result<(File, usize), MachineInitError> {
-            let fp = File::open(path)
-                .with_context(|| format!("failed to open bootrom {path:?}"))?;
-            let len = fp
-                .metadata()
-                .with_context(|| {
-                    format!("failed to query metadata for bootrom {path:?}")
-                })?
-                .len();
-            if len % (PAGE_SIZE as u64) != 0 {
-                Err(MachineInitError::BootromNotAligned {
-                    path: path.to_string_lossy().to_string(),
-                    length: len,
-                    align: PAGE_SIZE as u64,
-                })
-            } else {
-                Ok((fp, len as usize))
-            }
-        }
-
-        let (romfp, rom_len) = open_bootrom(path)
-            .unwrap_or_else(|e| panic!("Cannot open bootrom: {e}"));
-
         let mem = self.machine.acc_mem.access().unwrap();
         let mapping = mem
             .direct_writable_region_by_name("bootrom")
             .context("failed to map guest bootrom region")?;
-        let offset = mapping.len() - rom_len;
+        let offset = mapping.len().checked_sub(rom_len).ok_or_else(|| {
+            MachineInitError::BootromInvalidSize {
+                path: path.to_string_lossy().to_string(),
+                length: rom_len as u64,
+                max: mapping.len(),
+            }
+        })?;
         let submapping = mapping.subregion(offset, rom_len).unwrap();
-        let nread =
-            submapping.pread(&romfp, rom_len, 0).with_context(|| {
-                format!(
-                    "failed to read bootrom {path:?} into guest memory mapping"
-                )
-            })?;
+        let nread = submapping.pread(romfp, rom_len, 0).with_context(|| {
+            format!("failed to read bootrom {path:?} into guest memory mapping")
+        })?;
         if nread != rom_len {
             return Err(MachineInitError::BootromReadTruncated {
                 rom_len,
@@ -1016,6 +1045,7 @@ impl MachineInitializer<'_> {
         chipset: &RegisteredChipset,
     ) -> Result<(), MachineInitError> {
         // Only create the vector if the kstat_sampler exists.
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut interface_ids: Option<NetworkInterfaceIds> =
             self.kstat_sampler.as_ref().map(|_| Vec::new());
 
@@ -1023,53 +1053,87 @@ impl MachineInitializer<'_> {
             info!(self.log, "Creating vNIC {}", device_name);
             let bdf: pci::Bdf = nic.device_spec.pci_path.into();
 
-            // Set viona device parameters. The parameters here (copy_data and
-            // header_pad) require `viona::ApiVersion::V3`, below Propolis'
-            // minimum of V6, so we can always set them.
-            //
-            // The values chosen here are tuned to maximize performance when
-            // Propolis is used with OPTE in a full Oxide rack deployment,
-            // although they should not negatively impact use outside those
-            // conditions.  These parameters and their effects (save for
-            // performance delta) are not guest-visible.
-            let params = Some(virtio::viona::DeviceParams {
-                // Loan guest packet data, rather than allocating fresh
-                // buffers and copying it.
-                copy_data: false,
-                // Leave room for underlay encapsulation:
-                // - ethernet: 14
-                // - IPv6: 40
-                // - UDP: 8
-                // - Geneve: 8–16 (due to options)
-                // - (and then round up to nearest 8)
-                header_pad: 80,
-            });
+            #[cfg(not(target_os = "linux"))]
+            {
+                // Set viona device parameters. The parameters here (copy_data
+                // and header_pad) require `viona::ApiVersion::V3`, below
+                // Propolis' minimum of V6, so we can always set them.
+                //
+                // The values chosen here are tuned to maximize performance when
+                // Propolis is used with OPTE in a full Oxide rack deployment,
+                // although they should not negatively impact use outside those
+                // conditions.  These parameters and their effects (save for
+                // performance delta) are not guest-visible.
+                let params = Some(virtio::viona::DeviceParams {
+                    // Loan guest packet data, rather than allocating fresh
+                    // buffers and copying it.
+                    copy_data: false,
+                    // Leave room for underlay encapsulation:
+                    // - ethernet: 14
+                    // - IPv6: 40
+                    // - UDP: 8
+                    // - Geneve: 8–16 (due to options)
+                    // - (and then round up to nearest 8)
+                    header_pad: 80,
+                });
 
-            let viona = virtio::PciVirtioViona::new(
-                &nic.backend_spec.vnic_name,
-                &self.machine.hdl,
-                params,
-            )
-            .with_context(|| {
-                format!("failed to create viona device {device_name:?}")
-            })?;
+                let viona = virtio::PciVirtioViona::new(
+                    &nic.backend_spec.vnic_name,
+                    &self.machine.hdl,
+                    params,
+                )
+                .with_context(|| {
+                    format!("failed to create viona device {device_name:?}")
+                })?;
 
-            self.devices.insert(device_name.clone(), viona.clone());
+                self.devices.insert(device_name.clone(), viona.clone());
 
-            // Only push to interface_ids if kstat_sampler exists
-            if let Some(ref mut ids) = interface_ids {
-                ids.push((
-                    nic.device_spec.interface_id,
-                    viona.instance_id().with_context(|| {
-                        format!(
-                            "failed to get viona instance ID for network \
-                                device {device_name:?}"
-                        )
-                    })?,
-                ));
+                // Only push to interface_ids if kstat_sampler exists
+                if let Some(ref mut ids) = interface_ids {
+                    ids.push((
+                        nic.device_spec.interface_id,
+                        viona.instance_id().with_context(|| {
+                            format!(
+                                "failed to get viona instance ID for network \
+                                    device {device_name:?}"
+                            )
+                        })?,
+                    ));
+                }
+
+                chipset.pci_attach(bdf, viona);
             }
 
-            chipset.pci_attach(bdf, viona);
+            #[cfg(target_os = "linux")]
+            {
+                // Derive a deterministic locally-administered unicast MAC
+                // address from the interface UUID for Linux TAP devices.
+                let id_bytes = nic.device_spec.interface_id.as_bytes();
+                let mac = [
+                    0x02,
+                    id_bytes[11],
+                    id_bytes[12],
+                    id_bytes[13],
+                    id_bytes[14],
+                    id_bytes[15],
+                ];
+                let tap = virtio::PciVirtioTap::new(
+                    &nic.backend_spec.vnic_name,
+                    mac,
+                    virtio::tap::DEFAULT_QUEUE_SIZE,
+                    self.log.new(slog::o!("device" => device_name.to_string())),
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to create virtio-tap device {device_name:?} \
+                         for interface {:?}",
+                        nic.backend_spec.vnic_name
+                    )
+                })?;
+
+                self.devices.insert(device_name.clone(), tap.clone());
+                chipset.pci_attach(bdf, tap);
+            }
         }
 
         if let Some(sampler) = self.kstat_sampler.as_ref() {
@@ -1247,7 +1311,7 @@ impl MachineInitializer<'_> {
             bios_release_date: "The Aftermath 30, 3185 YOLD"
                 .try_into()
                 .unwrap(),
-            bios_rom_size: ((rom_size / (64 * 1024)) - 1) as u8,
+            bios_rom_size: (rom_size / (64 * 1024)).saturating_sub(1) as u8,
             bios_characteristics: type0::BiosCharacteristics::UNSUPPORTED,
             bios_ext_characteristics: type0::BiosExtCharacteristics::ACPI
                 | type0::BiosExtCharacteristics::UEFI
@@ -1668,5 +1732,233 @@ impl MachineInitializer<'_> {
             SpecKey::Name("guest-hv-interface".to_string()),
             guest_hv_interface,
         );
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn bootrom_region_size_preserves_2m_min_and_expands_for_4m() {
+        assert_eq!(bootrom_region_size(PAGE_SIZE), MAX_ROM_SIZE);
+        assert_eq!(bootrom_region_size(2 * MB), 2 * MB);
+        assert_eq!(bootrom_region_size(4 * MB), 4 * MB);
+        assert_eq!(bootrom_region_size(MAX_BOOTROM_SIZE), MAX_BOOTROM_SIZE);
+    }
+
+    #[test]
+    fn open_bootrom_validates_alignment_and_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "propolis-server-bootrom-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty = dir.join("empty.fd");
+        File::create(&empty).unwrap();
+        assert!(matches!(
+            open_bootrom(&empty),
+            Err(MachineInitError::BootromInvalidSize { length: 0, .. })
+        ));
+
+        let unaligned = dir.join("unaligned.fd");
+        File::create(&unaligned)
+            .unwrap()
+            .set_len(PAGE_SIZE as u64 + 1)
+            .unwrap();
+        assert!(matches!(
+            open_bootrom(&unaligned),
+            Err(MachineInitError::BootromNotAligned { .. })
+        ));
+
+        let rom2m = dir.join("rom2m.fd");
+        File::create(&rom2m).unwrap().set_len((2 * MB) as u64).unwrap();
+        let (_, len) = open_bootrom(&rom2m).unwrap();
+        assert_eq!(len, 2 * MB);
+
+        let rom4m = dir.join("rom4m.fd");
+        File::create(&rom4m).unwrap().set_len((4 * MB) as u64).unwrap();
+        let (_, len) = open_bootrom(&rom4m).unwrap();
+        assert_eq!(len, 4 * MB);
+
+        let oversized = dir.join("oversized.fd");
+        File::create(&oversized)
+            .unwrap()
+            .set_len((MAX_BOOTROM_SIZE + PAGE_SIZE) as u64)
+            .unwrap();
+        assert!(matches!(
+            open_bootrom(&oversized),
+            Err(MachineInitError::BootromInvalidSize { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_kvm_initialize_instance_with_4m_rom_and_no_nics() {
+        use propolis::enlightenment::bhyve::BhyveGuestInterface;
+        use propolis_api_types::instance::InstanceMetadata;
+        use propolis_api_types::instance_spec::components::backends::VirtioNetworkBackend;
+        use propolis_api_types::instance_spec::components::board::{
+            Chipset as SpecChipset, CpuTopology, GuestHypervisorInterface,
+            I440Fx,
+        };
+        use propolis_api_types::instance_spec::components::devices::{
+            SerialPortNumber, VirtioNic,
+        };
+        use propolis_api_types::instance_spec::PciPath;
+
+        if File::open("/dev/kvm").is_err() {
+            return;
+        }
+
+        struct NoopChipsetHandler;
+        impl crate::vm::guest_event::ChipsetEventHandler for NoopChipsetHandler {
+            fn chipset_halt(&self) {}
+            fn chipset_reset(&self) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "propolis-server-kvm-init-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rom_path = dir.join("ovmf-4m.fd");
+        File::create(&rom_path).unwrap().set_len((4 * MB) as u64).unwrap();
+
+        let (romfp, rom_len) = open_bootrom(&rom_path).unwrap();
+        let rom_region_size = bootrom_region_size(rom_len);
+        assert_eq!(rom_region_size, 4 * MB);
+
+        let cpuid = cpuid_utils::host::query_complete(
+            cpuid_utils::host::CpuidSource::BhyveDefault,
+        )
+        .expect("query KVM supported CPUID");
+        let topology = spec::VmTopology::new(
+            1,
+            CpuTopology::legacy_single_thread_sockets(1),
+        )
+        .unwrap();
+        let board = spec::Board {
+            cpus: 1,
+            memory_mb: 256,
+            chipset: SpecChipset::I440Fx(I440Fx { enable_pcie: false }),
+            guest_hv_interface: GuestHypervisorInterface::default(),
+            topology,
+            acpi_variant: acpi::AcpiVariant::V0,
+        };
+        let mut vm_spec = Spec::new(board, cpuid);
+        vm_spec.serial.insert(
+            SpecKey::Name("com1".to_string()),
+            spec::SerialPort {
+                num: SerialPortNumber::Com1,
+                device: spec::SerialPortDevice::Uart,
+            },
+        );
+
+        let properties = InstanceProperties {
+            id: uuid::Uuid::new_v4(),
+            name: "kvm-init-test".to_string(),
+            description: "linux kvm init test".to_string(),
+            metadata: InstanceMetadata {
+                project_id: uuid::Uuid::new_v4(),
+                silo_id: uuid::Uuid::new_v4(),
+                sled_id: uuid::Uuid::new_v4(),
+                sled_model: "linux-test".to_string(),
+                sled_revision: 0,
+                sled_serial: "0".to_string(),
+            },
+        };
+
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        let guest_hv: Arc<dyn Enlightenment> =
+            Arc::new(BhyveGuestInterface::new());
+        let machine = build_instance(
+            &properties.vm_name(),
+            &vm_spec,
+            rom_region_size,
+            false,
+            guest_hv,
+            log.clone(),
+        )
+        .expect("build_instance should succeed on Linux KVM");
+
+        let mut init = MachineInitializer {
+            log: log.clone(),
+            machine: &machine,
+            devices: Default::default(),
+            device_metadata: DeviceMetadataMap::new(),
+            block_backends: Default::default(),
+            crucible_backends: Default::default(),
+            spec: &vm_spec,
+            properties: &properties,
+            producer_registry: None,
+            state: MachineInitializerState::default(),
+            kstat_sampler: None,
+            stats_vm: VirtualMachine::new(vm_spec.board.cpus, &properties),
+        };
+
+        init.initialize_rom(&romfp, rom_len, &rom_path).unwrap();
+        let handler: Arc<dyn crate::vm::guest_event::ChipsetEventHandler> =
+            Arc::new(NoopChipsetHandler);
+        let chipset = init.initialize_chipset(&handler).unwrap();
+        init.initialize_rtc(&chipset).unwrap();
+        init.initialize_hpet();
+        let _com1 = init.initialize_uart(&chipset);
+        let _ps2 = init.initialize_ps2(&chipset);
+        init.initialize_network_devices(&chipset).await.unwrap();
+        init.initialize_storage_devices(&chipset, None).await.unwrap();
+        let _ramfb = init
+            .initialize_fwcfg(
+                vm_spec.board.cpus,
+                &None,
+                vm_spec.board.acpi_variant,
+            )
+            .unwrap();
+        init.initialize_cpus().await.unwrap();
+
+        // Verify migration prerequisites on Linux KVM handle.
+        assert!(machine.hdl.can_npt_operate());
+        let td = vmm::time::export_time_data(&machine.hdl).unwrap();
+        assert!(td.guest_freq > 0);
+
+        // Verify that an invalid NIC name returns an Err instead of panicking
+        // in illumos dladm_open.
+        drop(init);
+        let mut nic_spec = vm_spec.clone();
+        nic_spec.nics.insert(
+            SpecKey::Name("nic0".to_string()),
+            spec::Nic {
+                device_spec: VirtioNic {
+                    interface_id: uuid::Uuid::new_v4(),
+                    backend_id: SpecKey::Name("nic0-be".to_string()),
+                    pci_path: PciPath::new(0, 8, 0).unwrap(),
+                },
+                backend_spec: VirtioNetworkBackend {
+                    // Exceeds IFNAMSIZ so open_tap rejects it deterministically.
+                    vnic_name: "invalid-linux-tap-interface-name-too-long"
+                        .to_string(),
+                },
+            },
+        );
+        let mut init_nic = MachineInitializer {
+            log,
+            machine: &machine,
+            devices: Default::default(),
+            device_metadata: DeviceMetadataMap::new(),
+            block_backends: Default::default(),
+            crucible_backends: Default::default(),
+            spec: &nic_spec,
+            properties: &properties,
+            producer_registry: None,
+            state: MachineInitializerState::default(),
+            kstat_sampler: None,
+            stats_vm: VirtualMachine::new(nic_spec.board.cpus, &properties),
+        };
+        assert!(init_nic.initialize_network_devices(&chipset).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

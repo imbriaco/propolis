@@ -88,6 +88,30 @@ This is a living document tracking the architectural design, tradeoffs, and impl
 ### D11: Linux Build Note (OpenSSL 3 on Hosts with OpenSSL 4)
 - On newer Linux distributions shipping OpenSSL 4 as default `/usr/include/openssl`, `openssl-sys 0.9.107` (pulled in by `omicron`/`crucible` for `propolis-server`) requires pointing at OpenSSL 3 headers/libs (e.g., `PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig` or `OPENSSL_INCLUDE_DIR=/usr/include/openssl-3 OPENSSL_LIB_DIR=/usr/lib/openssl-3`).
 
+### D12: `EAGAIN` from `KVM_RUN` During SMP AP Startup
+- **Context**: When an AP receives an INIT-SIPI sequence via the in-kernel LAPIC, KVM transitions the AP out of `MP_STATE_UNINITIALIZED` / `WAIT_FOR_SIPI` and may return `-EAGAIN` from `KVM_RUN` before entering guest mode.
+- **Decision**: Treat both `EINTR` and `EAGAIN` from `KVM_RUN` as `VmExitKind::Bogus` in `KvmVcpu::run()`, letting the Propolis vCPU loop immediately re-enter `KVM_RUN`.
+
+### D13: Atomic `KVM_SET_SREGS` & `EFER.LMA` Sync for 64-Bit Long Mode & Migration
+- **Context**: Propolis's bhyve-oriented vCPU import restores control registers (`cr0`, `cr3`, `cr4`, `efer`, `apic_base`) and segment descriptors individually via `set_reg` / `set_segreg`. On Linux KVM, setting `CR0.PG` while `EFER.LME` is set without updating `EFER.LMA`, or writing long-mode `CR0`/`CR4`/`EFER` one register at a time via separate `KVM_SET_SREGS` calls, causes KVM to reject intermediate states with `EINVAL`.
+- **Decision**:
+  - Automatically synchronize `sregs.efer` `LMA` bit whenever `set_reg(VM_REG_GUEST_CR0)` enables/disables `CR0.PG` with `EFER.LME` set.
+  - Add atomic `KvmVcpu::write_ctrl_regs_v1()` and `KvmVcpu::write_seg_regs_v1()` helpers used by `Vcpu::import()` on Linux so all control/segment registers and descriptor tables are committed in single `KVM_SET_SREGS` ioctls.
+
+### D14: `PioBus` Base-Port + Offset Convention for Userspace RTC
+- **Context**: Propolis's `PioBus` passes `(base_port, rwo)` to handlers where `rwo.offset()` distinguishes ports within the registered range (`0` = `0x70` index register, `1` = `0x71` data register), rather than passing the exact I/O port number.
+- **Decision**: Dispatch `KvmRtc::pio_rw()` on `rwo.offset()` (`0` vs `1`) rather than `port`. Verified both by direct unit/integration tests and by booting a real Linux kernel (`rtc_cmos` driver reading our emulated CMOS clock).
+
+### D15: Dynamic Bootrom Sizing (2 MiB to 16 MiB) in `propolis-standalone` & `propolis-server`
+- **Context**: Oxide's illumos OVMF build is 2 MiB (`MAX_ROM_SIZE = 0x20_0000`), whereas standard Linux distro OVMF builds are commonly 4 MiB (or larger). Both `propolis-standalone` and `propolis-server` previously fixed the bootrom region to 2 MiB.
+- **Decision**: Preserve `MAX_ROM_SIZE = 2 MiB` as the minimum bootrom region size (keeping 2 MiB Oxide OVMF memory layout unchanged) and dynamically expand up to `MAX_BOOTROM_SIZE = 16 MiB` (`0xff00_0000..0x1_0000_0000`, safely above KVM TSS at `0xfeff_b000..0xfeff_f000` and matching SMBIOS Type 0 limits).
+
+### D16: Linux Networking & Reservoir Handling in `propolis-standalone` and `propolis-server`
+- **Reservoir**: Linux KVM does not use illumos's VMM memory reservoir. `propolis-server`'s `reservoir_decide()` returns `false` cleanly on Linux (including under `--features omicron-build`), and `propolis-standalone` skips reservoir allocation on Linux.
+- **Networking**:
+  - `propolis-standalone` supports `"pci-virtio-tap"` backed by `PciVirtioTap` (`/dev/net/tun` with `IFF_TAP | IFF_NO_PI`), plus `--start-immediately` / `--no-wait-console` for non-interactive/automated runs.
+  - `propolis-server`'s `initialize_network_devices()` uses `PciVirtioTap` under `#[cfg(target_os = "linux")]` (deriving a deterministic locally-administered unicast MAC from `interface_id`) while preserving `PciVirtioViona` on illumos.
+
 ---
 
 ## Implementation Progress
@@ -97,5 +121,5 @@ This is a living document tracking the architectural design, tradeoffs, and impl
 - [x] Step 3: KVM backend in `lib/propolis/src/vcpu.rs` & `exits.rs` (execution, regs, CPUID, migration)
 - [x] Step 4: Userspace RTC, PM timer, HPET & KVM in-kernel PIC/IOAPIC/PIT state migration
 - [x] Step 5: Linux `pbind`, `cpuid-utils`, `vsock` epoll poller, and `virtio-tap`
-- [ ] Step 6: `propolis-standalone` and `propolis-server` Linux KVM integration
-- [ ] Step 7: End-to-end verification (unit tests, real KVM guest boots, SMP, devices, snapshots)
+- [x] Step 6: `propolis-standalone` and `propolis-server` Linux KVM integration
+- [x] Step 7: End-to-end verification (unit tests, real KVM guest boots, SMP, devices, Linux kernel boot, snapshots, server)

@@ -4,7 +4,13 @@
 
 //! Describes a server config which may be parsed from a TOML file.
 
-#[cfg(not(feature = "omicron-build"))]
+#[cfg(target_os = "linux")]
+pub fn reservoir_decide(log: &slog::Logger) -> bool {
+    slog::info!(log, "Linux KVM does not use a VMM reservoir");
+    false
+}
+
+#[cfg(all(not(target_os = "linux"), not(feature = "omicron-build")))]
 pub fn reservoir_decide(log: &slog::Logger) -> bool {
     // Automatically enable use of the memory reservoir (rather than transient
     // allocations) for guest memory if it meets some arbitrary size threshold.
@@ -37,8 +43,19 @@ pub fn reservoir_decide(log: &slog::Logger) -> bool {
     }
 }
 
-#[cfg(feature = "omicron-build")]
+#[cfg(all(not(target_os = "linux"), feature = "omicron-build"))]
 pub fn reservoir_decide(_log: &slog::Logger) -> bool {
     // Always use the reservoir in production
     true
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod test {
+    use super::*;
+
+    #[test]
+    fn reservoir_disabled_on_linux() {
+        let log = slog::Logger::root(slog::Discard, slog::o!());
+        assert!(!reservoir_decide(&log));
+    }
 }

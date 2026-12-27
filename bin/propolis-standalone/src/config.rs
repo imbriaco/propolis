@@ -362,6 +362,25 @@ pub fn parse_bdf(v: &str) -> Option<Bdf> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn parse_mac(v: &str) -> Option<[u8; 6]> {
+    let mut bytes = [0u8; 6];
+    let mut parts = v.split(':');
+    for slot in &mut bytes {
+        let part = parts.next()?;
+        if !(1..=2).contains(&part.len())
+            || !part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        *slot = u8::from_str_radix(part, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(bytes)
+}
+
 pub fn parse_cpuid(config: &Config) -> anyhow::Result<Option<CpuidSet>> {
     if let Some(profile) = config.cpuid_profile() {
         let vendor = match profile.vendor {

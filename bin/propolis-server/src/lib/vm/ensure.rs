@@ -112,7 +112,8 @@ use slog::{debug, info};
 
 use crate::{
     initializer::{
-        build_instance, MachineInitializer, MachineInitializerState,
+        bootrom_region_size, build_instance, open_bootrom, MachineInitializer,
+        MachineInitializerState,
     },
     migrate::destination::MigrationTargetInfo,
     spec::Spec,
@@ -530,11 +531,15 @@ async fn initialize_vm_objects(
     let guest_hv_lifecycle =
         enlightenment::as_lifecycle(Arc::clone(&guest_hv_interface));
 
+    let (romfp, rom_len) = open_bootrom(options.bootrom_path.as_path())?;
+    let rom_region_size = bootrom_region_size(rom_len);
+
     // Set up the 'shell' instance into which the rest of this routine will
     // add components.
     let machine = build_instance(
         &properties.vm_name(),
         &spec,
+        rom_region_size,
         options.use_reservoir,
         guest_hv_interface.clone(),
         vmm_log,
@@ -559,7 +564,8 @@ async fn initialize_vm_objects(
         stats_vm: VirtualMachine::new(spec.board.cpus, &properties),
     };
 
-    init.initialize_rom(options.bootrom_path.as_path())?;
+    init.initialize_rom(&romfp, rom_len, options.bootrom_path.as_path())?;
+    drop(romfp);
     let chipset = init.initialize_chipset(
         &(event_queue.clone()
             as Arc<dyn super::guest_event::ChipsetEventHandler>),

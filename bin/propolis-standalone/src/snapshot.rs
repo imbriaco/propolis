@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_os = "linux"))]
 use bhyve_api::{
     vdi_field_entry_v1, vdi_time_info_v1, ApiVersion, VAI_BOOT_HRTIME,
     VDC_VMM_ARCH, VDC_VMM_TIME,
@@ -432,6 +433,7 @@ pub struct VmGlobalState {
     // Fixing up the guest TSC is left as an exercise for later
 }
 
+#[cfg(not(target_os = "linux"))]
 fn export_global(hdl: &VmmHdl) -> io::Result<VmGlobalState> {
     if hdl.api_version()? > ApiVersion::V11 {
         let info = hdl.data_op(VDC_VMM_TIME, 1).read::<vdi_time_info_v1>()?;
@@ -448,6 +450,14 @@ fn export_global(hdl: &VmmHdl) -> io::Result<VmGlobalState> {
         Ok(VmGlobalState { boot_hrtime: boot_ent.vfe_value as i64 })
     }
 }
+
+#[cfg(target_os = "linux")]
+fn export_global(hdl: &VmmHdl) -> io::Result<VmGlobalState> {
+    let info = propolis::vmm::time::export_time_data(hdl)?;
+    Ok(VmGlobalState { boot_hrtime: info.boot_hrtime })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn import_global(hdl: &VmmHdl, state: &VmGlobalState) -> io::Result<()> {
     if hdl.api_version()? > ApiVersion::V11 {
         let mut info =
@@ -463,6 +473,14 @@ fn import_global(hdl: &VmmHdl, state: &VmGlobalState) -> io::Result<()> {
         hdl.data_op(VDC_VMM_ARCH, 1).write(&arch_entry)?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn import_global(hdl: &VmmHdl, state: &VmGlobalState) -> io::Result<()> {
+    let mut info = propolis::vmm::time::export_time_data(hdl)?;
+    info.boot_hrtime = state.boot_hrtime;
+    propolis::vmm::time::import_time_data(hdl, info)?;
+    Ok(())
 }
 
 /// Add some convenience wrappers atop [tar::Builder]

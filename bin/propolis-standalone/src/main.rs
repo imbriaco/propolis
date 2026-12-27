@@ -42,8 +42,10 @@ mod config;
 mod snapshot;
 
 const PAGE_OFFSET: u64 = 0xfff;
-// Arbitrary ROM limit for now
+// Minimum bootrom region size (2 MiB); larger ROM images expand the region up
+// to MAX_BOOTROM_SIZE so both 2 MiB Oxide OVMF and 4 MiB Linux OVMF images work.
 const MAX_ROM_SIZE: usize = 0x20_0000;
+const MAX_BOOTROM_SIZE: usize = 16 * MB;
 
 /// End address of the 32-bit PCI MMIO window.
 ///
@@ -774,12 +776,14 @@ impl Instance {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_machine(
     log: &slog::Logger,
     name: &str,
     vcpu_ids: &[u16],
     lowmem: usize,
     highmem: usize,
+    rom_region_size: usize,
     use_reservoir: bool,
     hv_interface: &config::HypervisorInterface,
 ) -> Result<propolis::Machine> {
@@ -793,7 +797,11 @@ fn build_machine(
     )?
     .vcpu_ids(vcpu_ids.iter().copied())?
     .add_mem_region(0, lowmem, "lowmem")?
-    .add_rom_region(0x1_0000_0000 - MAX_ROM_SIZE, MAX_ROM_SIZE, "bootrom")?
+    .add_rom_region(
+        0x1_0000_0000 - rom_region_size,
+        rom_region_size,
+        "bootrom",
+    )?
     .add_mmio_region(0xc000_0000, 0x2000_0000, "dev32")?
     .add_mmio_region(0xe000_0000, 0x1000_0000, "pcicfg")?;
 
@@ -835,7 +843,15 @@ fn build_machine(
 fn open_bootrom(path: &str) -> Result<(File, usize)> {
     let fp = File::open(path)?;
     let len = fp.metadata()?.len();
-    if len & PAGE_OFFSET != 0 {
+    if len == 0 || len > MAX_BOOTROM_SIZE as u64 {
+        Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "rom {} length {:x} must be non-zero and at most {:x}",
+                path, len, MAX_BOOTROM_SIZE
+            ),
+        ))
+    } else if len & PAGE_OFFSET != 0 {
         Err(Error::new(
             ErrorKind::InvalidData,
             format!(
@@ -924,7 +940,7 @@ fn generate_smbios(params: SmbiosParams) -> anyhow::Result<smbios::TableBytes> {
         vendor: "Oxide".try_into().unwrap(),
         bios_version,
         bios_release_date: "Bureaucracy 41, 3186 YOLD".try_into().unwrap(),
-        bios_rom_size: ((params.rom_size / (64 * 1024)) - 1) as u8,
+        bios_rom_size: (params.rom_size / (64 * 1024)).saturating_sub(1) as u8,
         bios_characteristics: type0::BiosCharacteristics::UNSUPPORTED,
         bios_ext_characteristics: type0::BiosExtCharacteristics::ACPI
             | type0::BiosExtCharacteristics::UEFI
@@ -1262,21 +1278,36 @@ fn setup_instance(
 
     let use_reservoir = config.main.use_reservoir.unwrap_or(false);
     if use_reservoir {
-        // Do a quick check of the reservoir size if asked to use it
-        //
-        // The actual VM create can TOCTOU race, but we can at least raise the
-        // issue nicely if things are way off.
-        let ctl = propolis::bhyve_api::VmmCtlFd::open()?;
-        let resv_info = ctl.reservoir_query()?;
-        if resv_info.vrq_free_sz < memsize {
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Do a quick check of the reservoir size if asked to use it
+            //
+            // The actual VM create can TOCTOU race, but we can at least raise
+            // the issue nicely if things are way off.
+            let ctl = propolis::bhyve_api::VmmCtlFd::open()?;
+            let resv_info = ctl.reservoir_query()?;
+            if resv_info.vrq_free_sz < memsize {
+                slog::warn!(
+                    log,
+                    "Reservoir lacks free capacity ({}MiB < {}MiB)",
+                    resv_info.vrq_free_sz / MB,
+                    memsize / MB
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
             slog::warn!(
                 log,
-                "Reservoir lacks free capacity ({}MiB < {}MiB)",
-                resv_info.vrq_free_sz / MB,
-                memsize / MB
+                "Memory reservoir is not supported on Linux KVM; ignoring \
+                 use_reservoir"
             );
         }
     }
+
+    let (romfp, rom_len) =
+        open_bootrom(&config.main.bootrom).context("Cannot open bootrom")?;
+    let rom_region_size = rom_len.max(MAX_ROM_SIZE);
 
     slog::info!(log, "Creating VM with {} vCPUs, {} lowmem, {} highmem",
         cpus, lowmem, highmem; "vcpu_ids" => %VcpuIds(vcpu_ids));
@@ -1286,6 +1317,7 @@ fn setup_instance(
         vcpu_ids,
         lowmem,
         highmem,
+        rom_region_size,
         use_reservoir,
         &config.main.hv_interface,
     )
@@ -1301,9 +1333,6 @@ fn setup_instance(
     );
     let mut device_metadata = DeviceMetadataMap::new();
     slog::info!(log, "VM created"; "name" => vm_name);
-
-    let (romfp, rom_len) =
-        open_bootrom(&config.main.bootrom).context("Cannot open bootrom")?;
 
     // Get necessary access to innards, now that it is nestled in `Instance`
     let mut inst_guard = inst.lock().unwrap();
@@ -1492,6 +1521,58 @@ fn setup_instance(
                         )?;
                     guard.inventory.register_instance(&viona, &bdf.to_string());
                     chipset_pci_attach(bdf, viona);
+                }
+                #[cfg(target_os = "linux")]
+                "pci-virtio-tap" => {
+                    let tap_name = dev
+                        .options
+                        .get("tap")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "missing required string option 'tap'"
+                            )
+                        })?;
+                    let mac = match dev.options.get("mac") {
+                        Some(val) => {
+                            let mac_str = val.as_str().ok_or_else(|| {
+                                anyhow::anyhow!("option 'mac' must be a string")
+                            })?;
+                            config::parse_mac(mac_str).ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "invalid MAC address '{mac_str}' \
+                                     (expected 6 colon-separated hex bytes)"
+                                )
+                            })?
+                        }
+                        None => [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                    };
+                    let queue_size = match dev.options.get("queue-size") {
+                        Some(toml::Value::Integer(v)) => u16::try_from(*v)
+                            .context(
+                                "option 'queue-size' out of range for u16",
+                            )?,
+                        Some(_) => {
+                            anyhow::bail!(
+                                "option 'queue-size' must be an integer"
+                            );
+                        }
+                        None => hw::virtio::tap::DEFAULT_QUEUE_SIZE,
+                    };
+                    let bdf = bdf.ok_or_else(|| {
+                        anyhow::anyhow!("missing or invalid 'pci-path' option")
+                    })?;
+
+                    let tap = hw::virtio::PciVirtioTap::new(
+                        tap_name,
+                        mac,
+                        queue_size,
+                        log.new(
+                            slog::o!("dev" => format!("virtio-tap-{tap_name}")),
+                        ),
+                    )?;
+                    guard.inventory.register_instance(&tap, &bdf.to_string());
+                    chipset_pci_attach(bdf, tap);
                 }
                 "pci-nvme" => {
                     let (backend, name) =
@@ -1761,6 +1842,10 @@ struct Args {
     #[clap(short, long, action)]
     restore: bool,
 
+    /// Start the VM immediately without waiting for a connection to ./ttya.
+    #[clap(long, alias = "no-wait-console", action)]
+    start_immediately: bool,
+
     /// Maximum log level filter.
     #[clap(
         long,
@@ -1772,8 +1857,13 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<ExitCode> {
-    let Args { target, snapshot, restore, log_level: LogFilter(log_level) } =
-        Args::parse();
+    let Args {
+        target,
+        snapshot,
+        restore,
+        start_immediately,
+        log_level: LogFilter(log_level),
+    } = Args::parse();
 
     // Ensure proper setup of USDT probes
     register_probes().context("Failed to setup USDT probes")?;
@@ -1835,15 +1925,23 @@ fn main() -> anyhow::Result<ExitCode> {
     })
     .context("Failed to register Ctrl-C signal handler.")?;
 
-    // Wait until someone connects to ttya
-    slog::info!(log, "Waiting for a connection to ttya");
-    if com1_sock.wait_for_connect() {
-        // Let the VM start and we're off to the races
+    if start_immediately {
         slog::info!(log, "Starting instance...");
         inst.eq().push(
             InstEvent::ReqStart,
-            EventCtx::User("UDS connection".to_string()),
+            EventCtx::User("start-immediately".to_string()),
         );
+    } else {
+        // Wait until someone connects to ttya
+        slog::info!(log, "Waiting for a connection to ttya");
+        if com1_sock.wait_for_connect() {
+            // Let the VM start and we're off to the races
+            slog::info!(log, "Starting instance...");
+            inst.eq().push(
+                InstEvent::ReqStart,
+                EventCtx::User("UDS connection".to_string()),
+            );
+        }
     }
 
     // wait for instance to be destroyed
