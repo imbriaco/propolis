@@ -128,6 +128,39 @@ This is a living document tracking the architectural design, tradeoffs, and impl
 - **Context**: Oxide's PHD conformance framework assumed illumos `libkvm` (`set_vmm_globals`), `pfexec` for spawning/killing `propolis-server` and `gcore`, and `pfexec zfs` for cloning disk images.
 - **Decision**: Keep all illumos behavior under `#[cfg(target_os = "illumos")]`. On Linux (`phd-tests/framework/src/host_api/linux.rs`, `test_vm/server.rs`, `disk/file.rs`), verify `/dev/kvm` accessibility directly, invoke `propolis-server` and `SIGTERM` without `pfexec`, and use direct `std::fs::copy` file-backed disks. All 68 PHD tests compile and register cleanly on Linux.
 
+### D21: High-Performance `PciVirtioTap` (`IFF_VNET_HDR`, Offloads, `MRG_RXBUF`, `EVENT_IDX`, Async TX/RX)
+- **Context**: Initial `PciVirtioTap` used plain `IFF_TAP | IFF_NO_PI` without offloads, fired an MSI-X ioctl per packet, and processed TX synchronously on the vCPU thread (limiting 64B UDP TX bursts to ~67 Kpps).
+- **Decision**:
+  - Open TAP with `IFF_TAP | IFF_NO_PI | IFF_VNET_HDR` (falling back to `IFF_TAP | IFF_NO_PI` if attaching to a non-`VNET_HDR` persistent TAP; auto-detecting `IFF_VNET_HDR` via `TUNGETIFF` in `from_fd()`).
+  - Advertise `VIRTIO_NET_F_CSUM`, `GUEST_CSUM`, `HOST/GUEST_TSO4/TSO6/ECN`, `VIRTIO_NET_F_MGR_RXBUF`, and `VIRTIO_F_EVENT_IDX`, configuring `TUNSETVNETHDRSZ` and `TUNSETOFFLOAD` on feature negotiation.
+  - Add `VirtQueue::push_used_no_notify()` + `notify_used()` to coalesce MSI-X interrupts across 64-frame RX/TX bursts.
+  - Implement mergeable RX buffer splitting (`num_buffers` at offset 10..12 of `virtio_net_hdr_v1`) for 64 KiB GSO/TSO RX segments, and arm `enable_intr()` + `SeqCst` fence before sleeping on `NoRxBuffers` to avoid `VIRTIO_F_EVENT_IDX` wakeup stalls.
+  - Offload TX to a dedicated async `virtio-tap-tx` worker thread (with inline fallback when `start()` has not been called), lifting 64B UDP TX rate 3.36x (67.0 -> 225.3 Kpps) and TCP TX/RX to 15.1 / 42.0 Gbps.
+
+---
+
+## Comparative Benchmark: Propolis (Linux KVM) vs Cloud Hypervisor v55.0
+
+Measured on Linux `7.3.6-17-omarchy` (`x86_64`, AMD Zen 5) with identical guest kernel (`vmlinuz`), custom static C initramfs (`tools/bench_vs_cloud_hypervisor.py`), 2 vCPUs, 512 MiB RAM, 128 MiB tmpfs `virtio-blk` (`queue_size=256`), and real kernel TAP `tap0` (`IFF_VNET_HDR`, `queue_size=256`, `10.77.0.1/24 <-> 10.77.0.2/24` inside `unshare -U -r -n`), using `propolis` release example `kvm_bench` (`--release`) vs `/usr/bin/cloud-hypervisor-static` (5 boot trials, 3 full workload trials, medians reported):
+
+| Metric | Propolis KVM | Cloud-HV v55 | Ratio (Prop/CH) | Notes |
+|---|---:|---:|---:|---|
+| Cold boot to `/init` | 491.2 ms | 232.8 ms | 2.11x | Propolis defaults to `Bhyve` CPUID (PIT TSC cal); CH exposes `KVM` PV clock/EOI/spinlocks |
+| Host `VmRSS` | 213.5 MiB | 180.1 MiB | 1.19x | — |
+| Guest CPU compute | 59.37 ms | 59.28 ms | 1.00x | Native KVM parity |
+| `CPUID` VM-exit | 1,297 ns | 1,318 ns | 0.98x | Parity |
+| Userspace PIO (`0x3fd` UART LSR) | 4,332 ns | 5,742 ns | 0.75x | **Propolis 25% faster** |
+| `virtio-blk` Seq Write (1 MiB) | 5,734 MiB/s | 4,811 MiB/s | 1.19x | **Propolis 19% faster** |
+| `virtio-blk` Seq Read (1 MiB) | 8,105 MiB/s | 5,427 MiB/s | 1.49x | **Propolis 49% faster** |
+| `virtio-blk` 4K Rand Read QD=1 | 38.3k IOPS (26.1 µs) | 46.9k IOPS (21.3 µs) | 0.82x | Propolis `FileBackend` threadpool vs CH `io_uring` |
+| `virtio-blk` 4K Rand Write QD=1 | 37.3k IOPS (26.8 µs) | 46.6k IOPS (21.5 µs) | 0.80x | Same |
+| `virtio-blk` 4K Rand Read 4T | 75.8k IOPS | 125.3k IOPS | 0.61x | Same (`io_uring` concurrency advantage) |
+| `virtio-blk` 4K Rand Write 4T | 73.5k IOPS | 129.2k IOPS | 0.57x | Same |
+| `virtio-net` TCP RTT p50 / p99 | 31.1 / 48.2 µs | 21.0 / 31.2 µs | 1.48x | CH uses in-kernel `KVM_IOEVENTFD`; Propolis wakes TX via userspace kick + `eventfd` |
+| `virtio-net` TCP Bulk TX (256 MiB) | **15.06 Gbps** | 7.97 Gbps | **1.89x** | **Propolis 89% faster** |
+| `virtio-net` TCP Bulk RX (256 MiB) | **41.97 Gbps** | 13.02 Gbps | **3.22x** | **Propolis 3.22x faster** |
+| `virtio-net` UDP 64B TX rate | 225.3 Kpps | 245.7 Kpps | 0.92x | Up 3.36x from 67.0 Kpps via async TX worker |
+
 ---
 
 ## Conformance Verification Summary
