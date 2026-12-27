@@ -10,7 +10,7 @@
 //! loadable kernel modules (`.ko` decompressed from `/usr/lib/modules`), using
 //! Propolis's real ACPI tables (RSDP/XSDT/FADT/MADT/DSDT/SSDT), 2-vCPU SMP,
 //! I440FX/PIIX3 chipset, HPET, COM1 UART, PS/2 controller, fw_cfg, VirtIO-Block,
-//! NVMe, and VirtIO-Vsock.
+//! NVMe, VirtIO-Vsock, and VirtIO-Net (`PciVirtioTap`).
 
 #![cfg(target_os = "linux")]
 
@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ use propolis::hw::pci;
 use propolis::hw::ps2::ctrl::PS2Ctrl;
 use propolis::hw::qemu::fwcfg::{self, Entry};
 use propolis::hw::uart::{LpcUart, LpcUartMetadata};
-use propolis::hw::virtio::{PciVirtioBlock, PciVirtioSock};
+use propolis::hw::virtio::{PciVirtioBlock, PciVirtioSock, PciVirtioTap};
 use propolis::intr_pins::FuncPin;
 use propolis::vcpu::Vcpu;
 use propolis::vmm::{self, Builder, CreateOpts, Machine};
@@ -60,6 +61,11 @@ const VSOCK_TEST_PORT: u32 = 5000;
 const VSOCK_BANNER: &[u8] = b"HELLO-FROM-REAL-LINUX-GUEST\n";
 const VSOCK_PAYLOAD_LEN: usize = 64 * 1024;
 const VSOCK_TOTAL_LEN: usize = VSOCK_BANNER.len() + VSOCK_PAYLOAD_LEN;
+
+const VIRTIO_NET_MAC: [u8; 6] = [0x02, 0x50, 0x52, 0x4f, 0x50, 0x01];
+const VIRTIO_NET_ETHERTYPE: u16 = 0x88b5;
+const VIRTIO_NET_MAGIC_XOR: u8 = 0x5a;
+const VIRTIO_NET_FRAME_COUNT: usize = 32;
 
 fn have_kvm() -> bool {
     std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok()
@@ -318,13 +324,18 @@ impl NewcCpio {
 fn compile_guest_init(tmpdir: &Path) -> Vec<u8> {
     let c_src = r#"
 #define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
@@ -333,6 +344,8 @@ fn compile_guest_init(tmpdir: &Path) -> Vec<u8> {
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <linux/reboot.h>
 #include <linux/vm_sockets.h>
 
@@ -340,6 +353,10 @@ fn compile_guest_init(tmpdir: &Path) -> Vec<u8> {
 #define VSOCK_PORT 5000U
 #define VSOCK_BANNER "HELLO-FROM-REAL-LINUX-GUEST\n"
 #define VSOCK_PAYLOAD_LEN 65536
+#define VIRTIO_NET_ETHERTYPE 0x88B5U
+#define VIRTIO_NET_MAGIC_XOR 0x5AU
+#define VIRTIO_NET_FRAME_COUNT 32
+#define VIRTIO_NET_EXPECTED_MAC "02:50:52:4f:50:01"
 
 static void emit_line(const char *msg) {
     char buf[256];
@@ -737,6 +754,228 @@ static int test_vsock(void) {
     return 0;
 }
 
+static int find_virtio_net_iface(char *out_name, size_t cap, int timeout_ms) {
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 50) {
+        DIR *dir = opendir("/sys/class/net");
+        if (dir) {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                const char *name = ent->d_name;
+                if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+                    strcmp(name, "lo") == 0) {
+                    continue;
+                }
+                if (strncmp(name, "eth", 3) == 0 || strncmp(name, "en", 2) == 0) {
+                    snprintf(out_name, cap, "%s", name);
+                    closedir(dir);
+                    return 0;
+                }
+            }
+            closedir(dir);
+        }
+        usleep(50000);
+    }
+    return -1;
+}
+
+static int test_virtio_net(void) {
+    char ifname[IFNAMSIZ] = {0};
+    if (find_virtio_net_iface(ifname, sizeof(ifname), 5000) != 0) {
+        printf("FAIL:VIRTIO_NET:no eth*/en* interface appeared in /sys/class/net\n");
+        fflush(stdout);
+        return -1;
+    }
+
+    char addr_path[128];
+    char mac_str[64] = {0};
+    snprintf(addr_path, sizeof(addr_path), "/sys/class/net/%s/address", ifname);
+    if (read_text_file(addr_path, mac_str, sizeof(mac_str)) != 0) {
+        printf("FAIL:VIRTIO_NET:cannot read %s: %s\n", addr_path, strerror(errno));
+        fflush(stdout);
+        return -1;
+    }
+    printf("INFO: VIRTIO_NET iface=%s mac=%s\n", ifname, mac_str);
+    fflush(stdout);
+    if (strcmp(mac_str, VIRTIO_NET_EXPECTED_MAC) != 0) {
+        printf("FAIL:VIRTIO_NET:expected mac %s, got %s\n",
+               VIRTIO_NET_EXPECTED_MAC, mac_str);
+        fflush(stdout);
+        return -1;
+    }
+
+    int sock = socket(AF_PACKET, SOCK_RAW, htons(VIRTIO_NET_ETHERTYPE));
+    if (sock < 0) {
+        printf("FAIL:VIRTIO_NET:socket(AF_PACKET) failed: %s\n", strerror(errno));
+        fflush(stdout);
+        return -1;
+    }
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    if (ioctl(sock, SIOCGIFFLAGS, &ifr) != 0) {
+        printf("FAIL:VIRTIO_NET:SIOCGIFFLAGS(%s) failed: %s\n", ifname, strerror(errno));
+        fflush(stdout);
+        close(sock);
+        return -1;
+    }
+    ifr.ifr_flags |= (IFF_UP | IFF_RUNNING);
+    if (ioctl(sock, SIOCSIFFLAGS, &ifr) != 0) {
+        printf("FAIL:VIRTIO_NET:SIOCSIFFLAGS(%s) failed: %s\n", ifname, strerror(errno));
+        fflush(stdout);
+        close(sock);
+        return -1;
+    }
+
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    if (ioctl(sock, SIOCGIFINDEX, &ifr) != 0) {
+        printf("FAIL:VIRTIO_NET:SIOCGIFINDEX(%s) failed: %s\n", ifname, strerror(errno));
+        fflush(stdout);
+        close(sock);
+        return -1;
+    }
+    int ifindex = ifr.ifr_ifindex;
+
+    char carrier_path[128];
+    snprintf(carrier_path, sizeof(carrier_path), "/sys/class/net/%s/carrier", ifname);
+    for (int wait_ms = 0; wait_ms < 2000; wait_ms += 20) {
+        char carrier[16] = {0};
+        if (read_text_file(carrier_path, carrier, sizeof(carrier)) == 0 &&
+            strcmp(carrier, "1") == 0) {
+            break;
+        }
+        usleep(20000);
+    }
+
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family = AF_PACKET;
+    sll.sll_protocol = htons(VIRTIO_NET_ETHERTYPE);
+    sll.sll_ifindex = ifindex;
+    if (bind(sock, (struct sockaddr *)&sll, sizeof(sll)) != 0) {
+        printf("FAIL:VIRTIO_NET:bind(ifindex=%d) failed: %s\n", ifindex, strerror(errno));
+        fflush(stdout);
+        close(sock);
+        return -1;
+    }
+
+    static const uint8_t guest_mac[6] = {0x02, 0x50, 0x52, 0x4f, 0x50, 0x01};
+    static const uint8_t host_mac[6]  = {0x02, 0x50, 0x52, 0x4f, 0x50, 0xfe};
+
+    uint8_t tx[1518];
+    uint8_t expected[1518];
+    uint8_t rx[2048];
+
+    for (int i = 0; i < VIRTIO_NET_FRAME_COUNT; i++) {
+        size_t payload_len = (i == 15 || i == VIRTIO_NET_FRAME_COUNT - 1)
+            ? 1400U
+            : (46U + (size_t)i * 40U);
+        size_t frame_len = 14U + payload_len;
+
+        memcpy(tx, host_mac, 6);
+        memcpy(tx + 6, guest_mac, 6);
+        tx[12] = (uint8_t)((VIRTIO_NET_ETHERTYPE >> 8) & 0xffU);
+        tx[13] = (uint8_t)(VIRTIO_NET_ETHERTYPE & 0xffU);
+        tx[14] = (uint8_t)(0xA0U + (uint32_t)i);
+        tx[15] = (uint8_t)i;
+        fill_pattern(tx + 16, payload_len - 2U, 29U + (uint32_t)i * 7U, 0x11U + (uint32_t)i, 3U);
+
+        memcpy(expected, guest_mac, 6);
+        memcpy(expected + 6, host_mac, 6);
+        expected[12] = tx[12];
+        expected[13] = tx[13];
+        memcpy(expected + 14, tx + 14, payload_len);
+        expected[14] ^= VIRTIO_NET_MAGIC_XOR;
+
+        ssize_t sent = send(sock, tx, frame_len, 0);
+        if (sent != (ssize_t)frame_len) {
+            printf("FAIL:VIRTIO_NET:frame %d send(%zu) returned %zd: %s\n",
+                   i, frame_len, sent, strerror(errno));
+            fflush(stdout);
+            close(sock);
+            return -1;
+        }
+
+        int got_reply = 0;
+        struct timespec start_ts, now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &start_ts);
+        for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            long elapsed_ms = (now_ts.tv_sec - start_ts.tv_sec) * 1000L +
+                              (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000L;
+            if (elapsed_ms >= 5000L) {
+                break;
+            }
+            struct pollfd pfd;
+            pfd.fd = sock;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, (int)(5000L - elapsed_ms));
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                printf("FAIL:VIRTIO_NET:frame %d poll failed: %s\n", i, strerror(errno));
+                fflush(stdout);
+                close(sock);
+                return -1;
+            }
+            if (prc == 0) {
+                break;
+            }
+
+            struct sockaddr_ll from;
+            socklen_t from_len = sizeof(from);
+            ssize_t rlen = recvfrom(sock, rx, sizeof(rx), 0,
+                                    (struct sockaddr *)&from, &from_len);
+            if (rlen < 0) {
+                if (errno == EINTR) continue;
+                printf("FAIL:VIRTIO_NET:frame %d recvfrom failed: %s\n", i, strerror(errno));
+                fflush(stdout);
+                close(sock);
+                return -1;
+            }
+            if (from.sll_pkttype == PACKET_OUTGOING) {
+                continue;
+            }
+            if (rlen != (ssize_t)frame_len) {
+                printf("FAIL:VIRTIO_NET:frame %d len mismatch (expected=%zu got=%zd)\n",
+                       i, frame_len, rlen);
+                fflush(stdout);
+                close(sock);
+                return -1;
+            }
+            if (memcmp(rx, expected, frame_len) != 0) {
+                for (size_t b = 0; b < frame_len; b++) {
+                    if (rx[b] != expected[b]) {
+                        printf("FAIL:VIRTIO_NET:frame %d byte %zu mismatch (expected=0x%02x got=0x%02x)\n",
+                               i, b, expected[b], rx[b]);
+                        break;
+                    }
+                }
+                fflush(stdout);
+                close(sock);
+                return -1;
+            }
+            got_reply = 1;
+            break;
+        }
+
+        if (!got_reply) {
+            printf("FAIL:VIRTIO_NET:frame %d timed out waiting for echoed reply\n", i);
+            fflush(stdout);
+            close(sock);
+            return -1;
+        }
+    }
+
+    close(sock);
+    printf("INFO: VIRTIO_NET verified %d frames (including 1400-byte payload)\n",
+           VIRTIO_NET_FRAME_COUNT);
+    fflush(stdout);
+    emit_line("PASS:VIRTIO_NET");
+    return 0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -765,6 +1004,7 @@ int main(void) {
     (void)test_block_device("VIRTIO_BLK", "/dev/vda", 31, 0xA5, 4, 53, 0x5A, 3);
     (void)test_block_device("NVME", "/dev/nvme0n1", 41, 0xC3, 4, 67, 0x3C, 3);
     (void)test_vsock();
+    (void)test_virtio_net();
 
     emit_line("PASS:POWEROFF");
     sync();
@@ -996,6 +1236,7 @@ fn run_vcpu_loop(vcpu: Arc<Vcpu>, stop: Arc<AtomicBool>, deadline: Instant) {
 /// - `PciVirtioBlock` read/write/fsync + host backing file verification
 /// - `PciNvme` read/write/fsync + host backing file verification
 /// - `PciVirtioSock` bidirectional 64 KiB+ streaming over host TCP proxy
+/// - `PciVirtioTap` raw Ethernet echo via Linux `virtio_net` over a socketpair
 /// - Clean ACPI S5 poweroff (`reboot(LINUX_REBOOT_CMD_POWER_OFF)`)
 #[test]
 fn kvm_linux_guest_full_conformance() {
@@ -1026,6 +1267,8 @@ fn kvm_linux_guest_full_conformance() {
             "virtio_blk",
             "nvme",
             "vmw_vsock_virtio_transport",
+            "virtio_net",
+            "af_packet",
         ],
     );
     eprintln!(
@@ -1276,6 +1519,122 @@ fn kvm_linux_guest_full_conformance() {
     let vsock_bdf = pci::Bdf::new(0, 6, 0).unwrap();
     hb.pci_attach(vsock_bdf, vsock_dev.clone(), lpc.route_lintr(vsock_bdf));
 
+    // Attach PciVirtioTap backed by a non-privileged Unix datagram socketpair
+    // and run a host responder that echoes EtherType 0x88B5 test frames.
+    let mut net_fds = [-1i32; 2];
+    let sp_rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+            net_fds.as_mut_ptr(),
+        )
+    };
+    assert_eq!(
+        sp_rc,
+        0,
+        "socketpair failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let net_dev_fd = unsafe { OwnedFd::from_raw_fd(net_fds[0]) };
+    let net_host_fd = unsafe { OwnedFd::from_raw_fd(net_fds[1]) };
+
+    let net_dev =
+        PciVirtioTap::from_fd(net_dev_fd, VIRTIO_NET_MAC, 256, log.clone());
+    let net_bdf = pci::Bdf::new(0, 7, 0).unwrap();
+    hb.pci_attach(net_bdf, net_dev.clone(), lpc.route_lintr(net_bdf));
+
+    let net_echo_count = Arc::new(AtomicUsize::new(0));
+    let net_echo_count_c = net_echo_count.clone();
+    let net_host_stop = Arc::new(AtomicBool::new(false));
+    let net_host_stop_c = net_host_stop.clone();
+
+    let net_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let fd = net_host_fd.as_raw_fd();
+        let mut buf = [0u8; 2048];
+        while !net_host_stop_c.load(Ordering::SeqCst)
+            && Instant::now() < deadline
+        {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 25) };
+            if prc <= 0 {
+                continue;
+            }
+            loop {
+                let n = unsafe {
+                    libc::recv(
+                        fd,
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                        0,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    panic!("virtio-net host recv error: {err}");
+                }
+                let n = n as usize;
+                if n < 15 {
+                    continue;
+                }
+                let ethertype = u16::from_be_bytes([buf[12], buf[13]]);
+                if ethertype != VIRTIO_NET_ETHERTYPE {
+                    continue;
+                }
+
+                // Swap dst/src MAC addresses and flip magic payload byte.
+                let mut dst_mac = [0u8; 6];
+                dst_mac.copy_from_slice(&buf[0..6]);
+                buf.copy_within(6..12, 0);
+                buf[6..12].copy_from_slice(&dst_mac);
+                buf[14] ^= VIRTIO_NET_MAGIC_XOR;
+
+                loop {
+                    let sent = unsafe {
+                        libc::send(
+                            fd,
+                            buf.as_ptr().cast::<libc::c_void>(),
+                            n,
+                            0,
+                        )
+                    };
+                    if sent == n as isize {
+                        net_echo_count_c.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    if sent < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline
+                        {
+                            let mut wpfd = libc::pollfd {
+                                fd,
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
+                            let _ = unsafe { libc::poll(&mut wpfd, 1, 25) };
+                            continue;
+                        }
+                        panic!("virtio-net host send error: {err}");
+                    }
+                    panic!(
+                        "virtio-net host short send: expected {n}, sent {sent}"
+                    );
+                }
+            }
+        }
+    });
+
     // Generate Propolis's real ACPI tables (RSDP/XSDT/FADT/MADT/DSDT/SSDT) and
     // expose them both via FwCfg AND relocated directly into guest RAM!
     let mut dev_meta = DeviceMetadataMap::new();
@@ -1357,6 +1716,7 @@ fn kvm_linux_guest_full_conformance() {
     vioblk.start().unwrap();
     nvme_dev.start().unwrap();
     vsock_dev.start().unwrap();
+    net_dev.start().unwrap();
     rt.block_on(Backend::start(vda_backend.as_ref())).unwrap();
     rt.block_on(Backend::start(nvme_backend.as_ref())).unwrap();
 
@@ -1494,10 +1854,13 @@ fn kvm_linux_guest_full_conformance() {
         "=== Real Linux guest serial output ===\n{serial_text}\n======================================"
     );
 
-    // Shut down host echo thread and Propolis devices cleanly.
+    // Shut down host responder threads and Propolis devices cleanly.
     vsock_host_stop.store(true, Ordering::SeqCst);
     echo_thread.join().expect("vsock echo thread joined");
+    net_host_stop.store(true, Ordering::SeqCst);
+    net_thread.join().expect("virtio-net responder thread joined");
 
+    net_dev.pause();
     vsock_dev.pause();
     vioblk.pause();
     nvme_dev.pause();
@@ -1507,6 +1870,7 @@ fn kvm_linux_guest_full_conformance() {
     lpc.pause();
     hb.pause();
 
+    net_dev.halt();
     vsock_dev.halt();
     vioblk.halt();
     nvme_dev.halt();
@@ -1543,6 +1907,7 @@ fn kvm_linux_guest_full_conformance() {
         "PASS:VIRTIO_BLK",
         "PASS:NVME",
         "PASS:VSOCK",
+        "PASS:VIRTIO_NET",
         "PASS:POWEROFF",
     ] {
         assert!(
@@ -1561,6 +1926,11 @@ fn kvm_linux_guest_full_conformance() {
     assert!(
         vsock_echo_done.load(Ordering::SeqCst),
         "host vsock echo server did not complete exchange"
+    );
+    let echoed_frames = net_echo_count.load(Ordering::SeqCst);
+    assert!(
+        echoed_frames >= VIRTIO_NET_FRAME_COUNT,
+        "host virtio-net responder echoed {echoed_frames} frames, expected >= {VIRTIO_NET_FRAME_COUNT}"
     );
 
     // Host-side verification of VirtIO-Block backing file contents.

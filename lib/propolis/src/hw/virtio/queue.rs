@@ -582,19 +582,32 @@ impl VirtQueue {
     }
 
     pub fn push_used(&self, chain: &mut Chain, mem: &MemCtx) {
+        self.push_used_no_notify(chain, mem);
+        self.notify_used(mem);
+    }
+
+    /// Write a completed descriptor chain into the `Used` ring without
+    /// immediately signaling the guest. Call [`Self::notify_used`] once after
+    /// pushing a batch of completions to coalesce interrupts.
+    pub fn push_used_no_notify(&self, chain: &mut Chain, mem: &MemCtx) {
         assert!(chain.idx.is_some());
-        let avail = self.avail.lock().unwrap();
         let mut used = self.used.lock().unwrap();
         let id = mem::replace(&mut chain.idx, None).unwrap();
         // XXX: for now, just go off of the write stats
         let len = chain.write_stat.bytes - chain.write_stat.bytes_remain;
         probes::virtio_vq_push!(|| (self as *const VirtQueue as u64, id, len));
         used.write_used(id, len, self.size(), mem);
+        chain.reset();
+    }
 
+    /// Signal the guest if any completions written since the last check
+    /// require an interrupt according to `AvailFlags` / `VIRTIO_F_EVENT_IDX`.
+    pub fn notify_used(&self, mem: &MemCtx) {
+        let avail = self.avail.lock().unwrap();
+        let mut used = self.used.lock().unwrap();
         if self.needs_intr_locked(&avail, &mut used, mem) {
             self.send_intr_locked(&used);
         }
-        chain.reset();
     }
 
     /// Set the backing interrupt resource for VQ
