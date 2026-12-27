@@ -10,6 +10,8 @@
 )]
 
 pub extern crate bhyve_api;
+#[cfg(target_os = "linux")]
+pub extern crate kvm_api;
 pub extern crate usdt;
 #[macro_use]
 extern crate bitflags;
@@ -73,23 +75,39 @@ pub fn version() -> &'static str {
                 version.push_str(" <unknown git commit>");
             }
 
-            version.push_str(", ");
-            match bhyve_api::api_version() {
-                Ok(v) => {
-                    write!(version, "bhyve API v{v}").unwrap();
-                }
-                Err(_) => {
-                    version.push_str("<unknown bhyve API version>");
+            #[cfg(target_os = "linux")]
+            {
+                version.push_str(", ");
+                match kvm_api::api_version() {
+                    Ok(v) => {
+                        write!(version, "KVM API v{v}").unwrap();
+                    }
+                    Err(_) => {
+                        version.push_str("<unknown KVM API version>");
+                    }
                 }
             }
 
-            version.push_str(", ");
-            match viona_api::api_version() {
-                Ok(v) => {
-                    write!(version, "viona API v{v}").unwrap();
+            #[cfg(not(target_os = "linux"))]
+            {
+                version.push_str(", ");
+                match bhyve_api::api_version() {
+                    Ok(v) => {
+                        write!(version, "bhyve API v{v}").unwrap();
+                    }
+                    Err(_) => {
+                        version.push_str("<unknown bhyve API version>");
+                    }
                 }
-                Err(_) => {
-                    version.push_str("<unknown viona API version>");
+
+                version.push_str(", ");
+                match viona_api::api_version() {
+                    Ok(v) => {
+                        write!(version, "viona API v{v}").unwrap();
+                    }
+                    Err(_) => {
+                        version.push_str("<unknown viona API version>");
+                    }
                 }
             }
 
@@ -108,7 +126,12 @@ mod test {
         let v = version();
         eprintln!("propolis {v}");
         assert!(v.contains(env!("CARGO_PKG_VERSION")));
-        assert!(v.contains("bhyve API"));
-        assert!(v.contains("viona API"));
+        #[cfg(target_os = "linux")]
+        assert!(v.contains("KVM API"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(v.contains("bhyve API"));
+            assert!(v.contains("viona API"));
+        }
     }
 }

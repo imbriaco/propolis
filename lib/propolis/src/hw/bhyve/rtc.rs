@@ -19,6 +19,11 @@ impl BhyveRtc {
         Arc::new(Self { hdl })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pio_rw(&self, port: u16, rwo: crate::common::RWOp) {
+        self.hdl.rtc_pio_rw(port, rwo);
+    }
+
     /// Synchronizes the time within the virtual machine
     /// represented by `hdl` with the current system clock,
     /// accurate to the second.
@@ -176,6 +181,7 @@ pub mod migrate {
     }
 
     impl BhyveRtcV2 {
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
             let vdi = hdl
                 .data_op(bhyve_api::VDC_RTC, 2)
@@ -184,10 +190,33 @@ pub mod migrate {
             Ok(vdi.into())
         }
 
+        #[cfg(target_os = "linux")]
+        pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                Ok(kvm.rtc.lock().unwrap().export())
+            } else {
+                Ok(Self {
+                    base_clock: 0,
+                    last_period: 0,
+                    cmos: [0u8; 128],
+                    addr: 0,
+                })
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
             hdl.data_op(bhyve_api::VDC_RTC, 2)
                 .write::<bhyve_api::vdi_rtc_v2>(&self.into())?;
 
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                kvm.rtc.lock().unwrap().import(self);
+            }
             Ok(())
         }
     }

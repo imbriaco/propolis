@@ -245,6 +245,20 @@ impl I440FxHostBridge {
     fn pio_rw(&self, port: u16, rwo: RWOp) {
         match port {
             pci::bits::PORT_PCI_CONFIG_ADDR => {
+                // Port 0xcf9 (offset 1, 1 byte) doubles as the PIIX3 / ACPI
+                // Reset Control Register.
+                if rwo.offset() == 1 && rwo.len() == 1 {
+                    if let RWOp::Write(wo) = rwo {
+                        let val = wo.read_u8();
+                        // Bit 2 = RCPU (reset CPU)
+                        if val & 0x04 != 0 {
+                            self.pin_reset.pulse();
+                        }
+                    } else if let RWOp::Read(ro) = rwo {
+                        ro.write_u8(0);
+                    }
+                    return;
+                }
                 self.pci_cfg.service_addr(rwo);
             }
             pci::bits::PORT_PCI_CONFIG_DATA => self
@@ -396,6 +410,20 @@ impl Piix3Lpc {
         .unwrap();
         pio.register(ibmpc::PORT_POST_CODE, ibmpc::LEN_POST_CODE, piofn)
             .unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            let rtc = Arc::clone(&self.rtc);
+            let rtc_fn =
+                Arc::new(move |port: u16, rwo: RWOp| rtc.pio_rw(port, rwo))
+                    as Arc<PioFn>;
+            pio.register(
+                crate::vmm::kvm::devices::PORT_RTC_ADDR,
+                crate::vmm::kvm::devices::LEN_RTC,
+                rtc_fn,
+            )
+            .unwrap();
+        }
     }
 
     fn pio_rw(&self, port: u16, rwo: RWOp) {
@@ -936,8 +964,20 @@ impl Piix3PM {
                 ro.write_u16(regs.pm_ctrl.bits());
             }
 
-            PmReg::PmTmr
-            | PmReg::GpSts
+            PmReg::PmTmr => {
+                #[cfg(target_os = "linux")]
+                {
+                    ro.write_u32(self.pmtimer.read_u32());
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    slog::debug!(self.log, "piix3pm unhandled read";
+                        "offset" => ro.offset(), "register" => ?id);
+                    ro.fill(0);
+                }
+            }
+
+            PmReg::GpSts
             | PmReg::GpEn
             | PmReg::PCntrl
             | PmReg::PLvl2

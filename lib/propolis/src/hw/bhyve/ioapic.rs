@@ -80,6 +80,7 @@ pub mod migrate {
     }
 
     impl IoApicV1 {
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
             let vdi = hdl
                 .data_op(bhyve_api::VDC_IOAPIC, 1)
@@ -88,10 +89,28 @@ pub mod migrate {
             Ok(vdi.into())
         }
 
+        #[cfg(target_os = "linux")]
+        pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                kvm.read_ioapic()
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
             hdl.data_op(bhyve_api::VDC_IOAPIC, 1)
                 .write::<bhyve_api::vdi_ioapic_v1>(&self.into())?;
 
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                kvm.write_ioapic(&self)?;
+            }
             Ok(())
         }
     }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::common::GuestData;
 use crate::common::Lifecycle;
 use crate::common::VcpuId;
+#[cfg(not(target_os = "linux"))]
 use crate::cpuid;
 use crate::enlightenment::Enlightenment;
 use crate::exits::*;
@@ -25,8 +26,11 @@ use cpuid_utils::{CpuidMapConversionError, CpuidSet};
 use migrate::VcpuReadWrite;
 use thiserror::Error;
 
+#[cfg(not(target_os = "linux"))]
 use bhyve_api::ApiVersion;
-use propolis_types::{CpuidIdent, CpuidVendor};
+#[cfg(not(target_os = "linux"))]
+use propolis_types::CpuidIdent;
+use propolis_types::CpuidVendor;
 
 #[usdt::provider(provider = "propolis")]
 mod probes {
@@ -101,6 +105,7 @@ impl Vcpu {
     }
 
     /// Sets the capabilities of the virtual CPU.
+    #[cfg(not(target_os = "linux"))]
     pub fn set_default_capabs(&self) -> Result<()> {
         // Enable exit-on-HLT so the host CPU does not spin in VM context when
         // the guest enters a HLT instruction.
@@ -113,7 +118,17 @@ impl Vcpu {
         unsafe { self.hdl.ioctl(bhyve_api::VM_SET_CAPABILITY, &mut cap) }
     }
 
+    /// Sets the capabilities of the virtual CPU.
+    #[cfg(target_os = "linux")]
+    pub fn set_default_capabs(&self) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.set_default_capabs()?;
+        }
+        Ok(())
+    }
+
     /// Sets the value of a register within the CPU.
+    #[cfg(not(target_os = "linux"))]
     pub fn set_reg(&self, reg: bhyve_api::vm_reg_name, val: u64) -> Result<()> {
         let mut regcmd = bhyve_api::vm_register {
             cpuid: self.id,
@@ -127,7 +142,17 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Sets the value of a register within the CPU.
+    #[cfg(target_os = "linux")]
+    pub fn set_reg(&self, reg: bhyve_api::vm_reg_name, val: u64) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.set_reg(reg, val)?;
+        }
+        Ok(())
+    }
+
     /// Gets the value of a register within the CPU.
+    #[cfg(not(target_os = "linux"))]
     pub fn get_reg(&self, reg: bhyve_api::vm_reg_name) -> Result<u64> {
         let mut regcmd = bhyve_api::vm_register {
             cpuid: self.id,
@@ -141,10 +166,21 @@ impl Vcpu {
         Ok(regcmd.regval)
     }
 
+    /// Gets the value of a register within the CPU.
+    #[cfg(target_os = "linux")]
+    pub fn get_reg(&self, reg: bhyve_api::vm_reg_name) -> Result<u64> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.get_reg(reg)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Set a segment register `reg` to a particular value `seg`.
     ///
     /// If `reg` is not a valid segment register, an error will
     /// be returned.
+    #[cfg(not(target_os = "linux"))]
     pub fn set_segreg(
         &self,
         reg: bhyve_api::vm_reg_name,
@@ -162,10 +198,24 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Set a segment register `reg` to a particular value `seg`.
+    #[cfg(target_os = "linux")]
+    pub fn set_segreg(
+        &self,
+        reg: bhyve_api::vm_reg_name,
+        seg: &bhyve_api::seg_desc,
+    ) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.set_segreg(reg, seg)?;
+        }
+        Ok(())
+    }
+
     /// Get the contents of segment register `reg`
     ///
     /// If `reg` is not a valid segment register, an error will
     /// be returned.
+    #[cfg(not(target_os = "linux"))]
     pub fn get_segreg(
         &self,
         reg: bhyve_api::vm_reg_name,
@@ -182,10 +232,24 @@ impl Vcpu {
         Ok(req.desc)
     }
 
+    /// Get the contents of segment register `reg`.
+    #[cfg(target_os = "linux")]
+    pub fn get_segreg(
+        &self,
+        reg: bhyve_api::vm_reg_name,
+    ) -> Result<bhyve_api::seg_desc> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.get_segreg(reg)
+        } else {
+            Ok(bhyve_api::seg_desc::default())
+        }
+    }
+
     /// Configure the (in-kernel) `cpuid` emulation state for this vCPU.
     ///
     /// If `values` contains no cpuid entries, then legacy emulation handling
     /// will be used.
+    #[cfg(not(target_os = "linux"))]
     pub fn set_cpuid(&self, values: CpuidSet) -> Result<()> {
         let mut config = bhyve_api::vm_vcpu_cpuid_config {
             vvcc_vcpuid: self.id,
@@ -212,10 +276,20 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Configure the (in-kernel) `cpuid` emulation state for this vCPU on KVM.
+    #[cfg(target_os = "linux")]
+    pub fn set_cpuid(&self, values: CpuidSet) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.set_cpuid(kvm, values)?;
+        }
+        Ok(())
+    }
+
     /// Query the configured (in-kernel) `cpuid` emulation state for this vCPU.
     ///
     /// If legacy cpuid handling is configured, the resulting [Set](CpuidSet)
     /// will contain no entries.
+    #[cfg(not(target_os = "linux"))]
     pub fn get_cpuid(&self) -> std::result::Result<CpuidSet, GetCpuidError> {
         let mut config = bhyve_api::vm_vcpu_cpuid_config {
             vvcc_vcpuid: self.id,
@@ -286,8 +360,22 @@ impl Vcpu {
         Ok(set)
     }
 
+    /// Query the configured (in-kernel) `cpuid` emulation state on KVM.
+    #[cfg(target_os = "linux")]
+    pub fn get_cpuid(&self) -> std::result::Result<CpuidSet, GetCpuidError> {
+        let Some(kvm) =
+            self.hdl.kvm_vm().map_err(GetCpuidError::ReadIoctlFailed)?
+        else {
+            return Ok(CpuidSet::new(self.hardware_vendor));
+        };
+        kvm.get_or_create_vcpu(self.id)
+            .map_err(GetCpuidError::ReadIoctlFailed)?
+            .get_cpuid()
+    }
+
     /// Issues a command to reset all state for the virtual CPU (including registers and
     /// pending interrupts).
+    #[cfg(not(target_os = "linux"))]
     pub fn reboot_state(&self) -> Result<()> {
         let mut vvr = bhyve_api::vm_vcpu_reset {
             vcpuid: self.id,
@@ -300,9 +388,20 @@ impl Vcpu {
 
         Ok(())
     }
+
+    /// Reset all state for the virtual CPU on KVM.
+    #[cfg(target_os = "linux")]
+    pub fn reboot_state(&self) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.reboot_state()?;
+        }
+        Ok(())
+    }
+
     /// Activates the virtual CPU.
     ///
     /// Fails if the CPU has already been activated.
+    #[cfg(not(target_os = "linux"))]
     pub fn activate(&self) -> Result<()> {
         let mut cpu = self.id;
 
@@ -312,7 +411,17 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Activates the virtual CPU on KVM.
+    #[cfg(target_os = "linux")]
+    pub fn activate(&self) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.activate()?;
+        }
+        Ok(())
+    }
+
     /// Set the state of a virtual CPU.
+    #[cfg(not(target_os = "linux"))]
     pub fn set_run_state(
         &self,
         state: u32,
@@ -330,7 +439,22 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Set the state of a virtual CPU on KVM.
+    #[cfg(target_os = "linux")]
+    pub fn set_run_state(
+        &self,
+        state: u32,
+        sipi_vector: Option<u8>,
+    ) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?
+                .set_run_state(state, sipi_vector)?;
+        }
+        Ok(())
+    }
+
     /// Get the state of the virtual CPU.
+    #[cfg(not(target_os = "linux"))]
     pub fn get_run_state(&self) -> Result<bhyve_api::vm_run_state> {
         let mut state =
             bhyve_api::vm_run_state { vcpuid: self.id, ..Default::default() };
@@ -338,6 +462,19 @@ impl Vcpu {
             self.hdl.ioctl(bhyve_api::VM_GET_RUN_STATE, &mut state)?;
         }
         Ok(state)
+    }
+
+    /// Get the state of the virtual CPU on KVM.
+    #[cfg(target_os = "linux")]
+    pub fn get_run_state(&self) -> Result<bhyve_api::vm_run_state> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.get_run_state()
+        } else {
+            Ok(bhyve_api::vm_run_state {
+                vcpuid: self.id,
+                ..Default::default()
+            })
+        }
     }
 
     /// Executes the guest by running the virtual CPU.
@@ -349,6 +486,7 @@ impl Vcpu {
     /// logic to force a [`VmExitKind::Bogus`] exit when the vCPU reaches a
     /// consistent state.  Other exit conditions, such as pending instruction
     /// emulation will take precedence until they are resolved.
+    #[cfg(not(target_os = "linux"))]
     pub fn run(
         &self,
         entry: &VmEntry,
@@ -376,7 +514,29 @@ impl Vcpu {
         Ok(VmExit::parse(&exit, api_version))
     }
 
+    /// Executes the guest by running the virtual CPU on Linux KVM.
+    #[cfg(target_os = "linux")]
+    pub fn run(
+        &self,
+        entry: &VmEntry,
+        exit_when_consistent: bool,
+    ) -> Result<VmExit> {
+        let Some(kvm) = self.hdl.kvm_vm()? else {
+            return Ok(VmExit::default());
+        };
+        let vcpu = kvm.get_or_create_vcpu(self.id)?;
+        probes::vm_entry!(|| self.id as u32);
+        let exit = vcpu.run(kvm, entry, exit_when_consistent)?;
+        probes::vm_exit!(|| (
+            self.id as u32,
+            exit.rip,
+            exit.kind.code() as u32
+        ));
+        Ok(exit)
+    }
+
     /// Issue a "barrier" for the vCPU, forcing an exit from guest context
+    #[cfg(not(target_os = "linux"))]
     pub fn barrier(&self) -> Result<()> {
         if self.hdl.api_version()? >= ApiVersion::V16 {
             // Use the official barrier operation, if available
@@ -399,6 +559,16 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Issue a "barrier" for the vCPU on Linux KVM, forcing an exit from guest
+    /// context via `immediate_exit` and the vCPU kick signal.
+    #[cfg(target_os = "linux")]
+    pub fn barrier(&self) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.barrier()?;
+        }
+        Ok(())
+    }
+
     /// Emit a barrier `Fn`, suitable for use as a
     /// [`TaskHdl`](tasks::TaskHdl) notifier to kick a vCPU out of VMM
     /// context so it undergo state changes in userspace.
@@ -412,11 +582,22 @@ impl Vcpu {
     }
 
     /// Send a Non Maskable Interrupt (NMI) to the vcpu.
+    #[cfg(not(target_os = "linux"))]
     pub fn inject_nmi(&self) -> Result<()> {
         let mut vm_nmi = bhyve_api::vm_nmi { cpuid: self.cpuid() };
         unsafe { self.hdl.ioctl(bhyve_api::VM_INJECT_NMI, &mut vm_nmi) }
     }
 
+    /// Send a Non Maskable Interrupt (NMI) to the vcpu on Linux KVM.
+    #[cfg(target_os = "linux")]
+    pub fn inject_nmi(&self) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.inject_nmi()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn inject_gp(&self) -> Result<()> {
         let mut vm_excp = bhyve_api::vm_exception {
             cpuid: self.cpuid(),
@@ -426,6 +607,14 @@ impl Vcpu {
             restart_instruction: 1,
         };
         unsafe { self.hdl.ioctl(bhyve_api::VM_INJECT_EXCEPTION, &mut vm_excp) }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn inject_gp(&self) -> Result<()> {
+        if let Some(kvm) = self.hdl.kvm_vm()? {
+            kvm.get_or_create_vcpu(self.id)?.inject_gp()?;
+        }
+        Ok(())
     }
 
     /// Process [`VmExit`] in the context of this vCPU, emitting a [`VmEntry`]
@@ -553,7 +742,8 @@ impl MigrateMulti for Vcpu {
         output.push(migrate::FpuStateV1::read(self)?.into())?;
         output.push(migrate::LapicV1::read(self)?.into())?;
 
-        // PMU was introduced in V18
+        // PMU was introduced in V18 on illumos bhyve
+        #[cfg(not(target_os = "linux"))]
         if bhyve_api::api_version()? >= ApiVersion::V18
             && self.hardware_vendor == CpuidVendor::Amd
         {
@@ -596,12 +786,15 @@ impl MigrateMulti for Vcpu {
 
 pub mod migrate {
     use std::io::Result;
+    #[cfg(not(target_os = "linux"))]
     use std::{convert::TryInto, io};
 
     use super::Vcpu;
     use crate::migrate::*;
 
-    use bhyve_api::{vdi_field_entry_v1, vm_reg_name, ApiVersion};
+    #[cfg(not(target_os = "linux"))]
+    use bhyve_api::ApiVersion;
+    use bhyve_api::{vdi_field_entry_v1, vm_reg_name};
     use serde::{Deserialize, Serialize};
 
     pub(super) trait VcpuReadWrite: Sized {
@@ -915,6 +1108,7 @@ pub mod migrate {
     }
 
     impl VcpuReadWrite for VcpuRunStateV1 {
+        #[cfg(not(target_os = "linux"))]
         fn read(vcpu: &Vcpu) -> Result<Self> {
             let run_state = vcpu.get_run_state()?;
 
@@ -924,11 +1118,6 @@ pub mod migrate {
                 .for_vcpu(vcpu.id)
                 .read_all()?;
 
-            // Load all of the pending interrupt/exception state
-            //
-            // If illumos#15143 support is missing, none of these fields will be
-            // present, so the values will remain false/zeroed.  Such an outcome
-            // is fine for now.
             let (
                 mut pending_nmi,
                 mut pending_extint,
@@ -964,6 +1153,16 @@ pub mod migrate {
             })
         }
 
+        #[cfg(target_os = "linux")]
+        fn read(vcpu: &Vcpu) -> Result<Self> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.read_run_state_v1()
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         fn write(self, vcpu: &Vcpu) -> Result<()> {
             vcpu.set_run_state(self.run_state, Some(self.sipi_vector))?;
             vcpu.set_reg(
@@ -990,12 +1189,6 @@ pub mod migrate {
                 ),
             ];
 
-            // Do not attempt to import interrupt/exception state unless there
-            // is proper support for it on the host we are running upon.
-            //
-            // When hosts with illumos#15143 integrated become common, the
-            // overall required version for propolis can grow to encompass V10
-            // and this check can be elided.
             if bhyve_api::api_version()? >= ApiVersion::V10 {
                 vcpu.hdl
                     .data_op(bhyve_api::VDC_VMM_ARCH, 1)
@@ -1003,6 +1196,14 @@ pub mod migrate {
                     .write_many(&ents)?;
             }
 
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, vcpu: &Vcpu) -> Result<()> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.write_run_state_v1(self)?;
+            }
             Ok(())
         }
     }
@@ -1190,6 +1391,7 @@ pub mod migrate {
             Ok(())
         }
     }
+    #[cfg(not(target_os = "linux"))]
     impl VcpuMsrsV1 {
         const fn valid_msr(ident: u32) -> bool {
             use super::bits::*;
@@ -1206,6 +1408,7 @@ pub mod migrate {
     }
 
     impl VcpuReadWrite for VcpuMsrsV1 {
+        #[cfg(not(target_os = "linux"))]
         fn read(vcpu: &Vcpu) -> Result<Self> {
             let raw_msrs: Vec<bhyve_api::vdi_field_entry_v1> = vcpu
                 .hdl
@@ -1224,20 +1427,28 @@ pub mod migrate {
                 })
                 .collect();
 
-            // Sort the output to make it more readable in case someone happens
-            // to be inspecting the device payloads
             filtered.sort_unstable_by_key(|v| v.ident);
 
             Ok(Self(filtered))
         }
 
+        #[cfg(target_os = "linux")]
+        fn read(vcpu: &Vcpu) -> Result<Self> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                let entries =
+                    kvm.get_or_create_vcpu(vcpu.id)?.read_msrs_v1(kvm)?;
+                Ok(Self(entries))
+            } else {
+                Ok(Self(Vec::new()))
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         fn write(self, vcpu: &Vcpu) -> Result<()> {
             let raw_msrs: Vec<bhyve_api::vdi_field_entry_v1> = self
                 .0
                 .into_iter()
                 .filter_map(|ent| {
-                    // belt-and-suspenders verification that provided MSRs are
-                    // acceptable for loading into the kernel vmm
                     if Self::valid_msr(ent.ident) {
                         Some(ent.into())
                     } else {
@@ -1253,9 +1464,18 @@ pub mod migrate {
 
             Ok(())
         }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, vcpu: &Vcpu) -> Result<()> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.write_msrs_v1(&self.0)?;
+            }
+            Ok(())
+        }
     }
 
     impl VcpuReadWrite for FpuStateV1 {
+        #[cfg(not(target_os = "linux"))]
         fn read(vcpu: &Vcpu) -> Result<Self> {
             let mut fpu_area_desc = bhyve_api::vm_fpu_desc::default();
 
@@ -1279,6 +1499,16 @@ pub mod migrate {
             Ok(Self { blob: fpu })
         }
 
+        #[cfg(target_os = "linux")]
+        fn read(vcpu: &Vcpu) -> Result<Self> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.read_fpu_v1()
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         fn write(mut self, vcpu: &Vcpu) -> Result<()> {
             let mut fpu_req = bhyve_api::vm_fpu_state {
                 vcpuid: vcpu.cpuid(),
@@ -1295,8 +1525,17 @@ pub mod migrate {
             }
             Ok(())
         }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, vcpu: &Vcpu) -> Result<()> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.write_fpu_v1(self)?;
+            }
+            Ok(())
+        }
     }
     impl VcpuReadWrite for LapicV1 {
+        #[cfg(not(target_os = "linux"))]
         fn read(vcpu: &Vcpu) -> Result<Self> {
             let mut vdi = vcpu
                 .hdl
@@ -1320,6 +1559,17 @@ pub mod migrate {
 
             Ok(vdi.into())
         }
+
+        #[cfg(target_os = "linux")]
+        fn read(vcpu: &Vcpu) -> Result<Self> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.read_lapic_v1()
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         fn write(self, vcpu: &Vcpu) -> Result<()> {
             // Be wary of illumos#16183 payloads
             if self.timer_target != 0 && self.page.icr_timer == 0 {
@@ -1336,8 +1586,17 @@ pub mod migrate {
 
             Ok(())
         }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, vcpu: &Vcpu) -> Result<()> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.write_lapic_v1(self)?;
+            }
+            Ok(())
+        }
     }
     impl VcpuReadWrite for PmuAmdV1 {
+        #[cfg(not(target_os = "linux"))]
         fn read(vcpu: &Vcpu) -> Result<Self> {
             let vdi = vcpu
                 .hdl
@@ -1348,6 +1607,12 @@ pub mod migrate {
             Ok(vdi.into())
         }
 
+        #[cfg(target_os = "linux")]
+        fn read(_vcpu: &Vcpu) -> Result<Self> {
+            Ok(Self { evtsel: [0; 6], counter: [0; 6] })
+        }
+
+        #[cfg(not(target_os = "linux"))]
         fn write(self, vcpu: &Vcpu) -> Result<()> {
             vcpu.hdl
                 .data_op(bhyve_api::VDC_PMU_AMD, 1)
@@ -1356,9 +1621,15 @@ pub mod migrate {
 
             Ok(())
         }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, _vcpu: &Vcpu) -> Result<()> {
+            Ok(())
+        }
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 mod bits {
     pub const MSR_DEBUGCTL: u32 = 0x1d9;
     pub const MSR_EFER: u32 = 0xc0000080;

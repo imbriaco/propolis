@@ -350,19 +350,43 @@ impl Builder {
             .unwrap_or(Arc::new(BhyveGuestInterface::new()));
 
         guest_hv_interface.attach(&acc_mem, hdl.clone());
+
+        // On Linux/KVM, register the userspace HPET MMIO region (0xfed0_0000)
+        // since KVM does not provide an in-kernel HPET.
+        #[cfg(target_os = "linux")]
+        {
+            let hpet_hdl = hdl.clone();
+            let hpet_fn = Arc::new(
+                move |_addr: usize, rwo: crate::common::RWOp<'_, '_>| {
+                    hpet_hdl.hpet_mmio_rw(rwo);
+                },
+            ) as Arc<crate::mmio::MmioFn>;
+            let _ = bus_mmio.register(
+                super::kvm::devices::HPET_MMIO_BASE,
+                super::kvm::devices::HPET_MMIO_LEN,
+                hpet_fn,
+            );
+        }
+
         let vcpus = self
             .vcpu_ids
             .iter()
             .map(|&id| {
-                Vcpu::new(
+                // On Linux/KVM, eagerly create each KVM vCPU during Machine
+                // finalization so all vCPUs exist before setup/run.
+                #[cfg(target_os = "linux")]
+                if let Some(kvm) = hdl.kvm_vm()? {
+                    let _ = kvm.get_or_create_vcpu(i32::from(id))?;
+                }
+                Ok(Vcpu::new(
                     hdl.clone(),
                     i32::from(id),
                     bus_mmio.clone(),
                     bus_pio.clone(),
                     guest_hv_interface.clone(),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         let machine = Machine {
             hdl: hdl.clone(),

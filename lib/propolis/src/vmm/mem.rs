@@ -195,6 +195,7 @@ impl PhysMap {
 
     /// Allocate a backing memseg, map it into the guest-physical space, and map
     /// both (the segment and guest mapping) into the process-virtual space.
+    #[cfg(not(target_os = "linux"))]
     fn seg_create_map(
         &mut self,
         addr: usize,
@@ -220,7 +221,40 @@ impl PhysMap {
         Ok((segid, map_guest, map_seg))
     }
 
+    /// Allocate a backing memfd on Linux, map it twice (guest-protected and
+    /// full R/W segment), and register the KVM memory slot.
+    #[cfg(target_os = "linux")]
+    fn seg_create_map(
+        &mut self,
+        addr: usize,
+        size: usize,
+        rom_name: Option<&str>,
+    ) -> Result<(i32, Arc<Mapping>, Arc<Mapping>)> {
+        let is_rom = rom_name.is_some();
+        let prot = if is_rom { Prot::READ | Prot::EXEC } else { Prot::ALL };
+        let memfd_name = rom_name.unwrap_or("propolis-ram");
+        let memfd = super::kvm::create_memfd(memfd_name, size)?;
+
+        let map_seg = Mapping::from_fd(size, Prot::RW, memfd.as_raw_fd(), 0)?;
+        let map_guest = Mapping::from_fd(size, prot, memfd.as_raw_fd(), 0)?;
+
+        let segid = self.next_segid;
+        let userspace_addr = map_seg.base_addr();
+        self.hdl.register_kvm_memslot(
+            segid,
+            addr,
+            size,
+            userspace_addr,
+            is_rom,
+        )?;
+        self.next_segid += 1;
+
+        Ok((segid, map_guest, map_seg))
+    }
+
     pub(crate) fn destroy(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.hdl.unregister_kvm_memslots();
         let map = Arc::get_mut(&mut self.map).expect(
             "no refs should remain to Physmap contents when destroy() called",
         );
@@ -355,20 +389,28 @@ pub(crate) struct Mapping {
 impl Mapping {
     /// Creates a new memory mapping from a `VmmHdl`, with the requested
     /// permissions.  The `size` and `devoff` must be `PAGE_SIZE` aligned.
+    #[cfg(any(test, not(target_os = "linux")))]
     fn new(
         size: usize,
         prot: Prot,
         vmm: &VmmHdl,
         devoff: i64,
     ) -> Result<Arc<Self>> {
-        let fd = vmm.fd();
+        Self::from_fd(size, prot, vmm.fd(), devoff)
+    }
 
+    fn from_fd(
+        size: usize,
+        prot: Prot,
+        fd: RawFd,
+        devoff: i64,
+    ) -> Result<Arc<Self>> {
         // We do not mmap() guest resources with the EXEC bit set
         let mmap_prot = prot.intersection(Prot::RW);
 
         // Safety:
         // With a NULL `addr`, the OS will pick a mapping location which does not
-        // conflict with other resources.  While the VmmFile is not something
+        // conflict with other resources.  While the backing file is not something
         // that should be truncated, it is the responsibility of the caller to
         // ensure that the underlying resources are not destroyed prior to
         // `Mapping`s which refer to them.
@@ -390,6 +432,11 @@ impl Mapping {
             .expect("mmap() result should be non-NULL");
 
         Ok(Arc::new(Self { ptr, len: size, prot }))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn base_addr(&self) -> usize {
+        self.ptr.as_ptr() as usize
     }
 }
 impl Drop for Mapping {

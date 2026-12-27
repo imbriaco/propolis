@@ -207,10 +207,18 @@ impl HyperV {
         log: &slog::Logger,
         features: Features,
     ) -> std::io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
         if features.extended_ioapic_rte
             && bhyve_api::api_version()? < bhyve_api::ApiVersion::V21
         {
             return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        #[cfg(target_os = "linux")]
+        if features.extended_ioapic_rte {
+            let kvm = kvm_api::KvmFd::open()?;
+            if kvm.check_extension(kvm_api::KVM_CAP_X2APIC_API)? <= 0 {
+                return Err(std::io::ErrorKind::Unsupported.into());
+            }
         }
 
         let acc_mem = MemAccessor::new_orphan();
@@ -524,6 +532,11 @@ impl super::Enlightenment for HyperV {
                 guest_freq: time_data.guest_freq,
                 msr_value: MsrReferenceTscValue::default(),
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = vmm_hdl.enable_hyperv_msr_exits();
         }
 
         // `attach` should only called once on each enlightenment instance.

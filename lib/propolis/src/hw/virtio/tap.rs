@@ -107,11 +107,8 @@ fn open_tap(ifname: &str) -> io::Result<(OwnedFd, String)> {
         return Err(io::Error::last_os_error());
     }
 
-    let nul_pos = ifr
-        .ifr_name
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(ifr.ifr_name.len());
+    let nul_pos =
+        ifr.ifr_name.iter().position(|&b| b == 0).unwrap_or(ifr.ifr_name.len());
     let assigned =
         String::from_utf8_lossy(&ifr.ifr_name[..nul_pos]).into_owned();
     Ok((fd, assigned))
@@ -123,9 +120,8 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if (flags & libc::O_NONBLOCK) == 0 {
-        let rc = unsafe {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)
-        };
+        let rc =
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -200,8 +196,7 @@ fn write_chain_bytes(chain: &mut Chain, mem: &MemCtx, buf: &[u8]) -> usize {
 }
 
 fn header_len_for_features(feat: u64) -> usize {
-    if (feat & VIRTIO_F_VERSION_1) != 0
-        || (feat & VIRTIO_NET_F_MGR_RXBUF) != 0
+    if (feat & VIRTIO_F_VERSION_1) != 0 || (feat & VIRTIO_NET_F_MGR_RXBUF) != 0
     {
         VIRTIO_NET_HDR_LEN_V1
     } else {
@@ -799,9 +794,7 @@ impl Lifecycle for PciVirtioTap {
 
     fn reset(&self) {
         self.virtio_state.reset(self);
-        self.shared
-            .hdr_len
-            .store(VIRTIO_NET_HDR_LEN_LEGACY, Ordering::Release);
+        self.shared.hdr_len.store(VIRTIO_NET_HDR_LEN_LEGACY, Ordering::Release);
     }
 
     fn halt(&self) {
@@ -938,8 +931,7 @@ mod test {
     impl TapHarness {
         fn new(mac: [u8; 6], qsize: u16) -> Self {
             let (dev_fd, host_fd) = make_socketpair();
-            let dev =
-                PciVirtioTap::from_fd(dev_fd, mac, qsize, test_logger());
+            let dev = PciVirtioTap::from_fd(dev_fd, mac, qsize, test_logger());
 
             let rx_layout = QueueLayout::new(0, qsize);
             let tx_layout = QueueLayout::new(rx_layout.end, qsize);
@@ -1067,10 +1059,7 @@ mod test {
         let mut ro = ReadOp::from_buf(0, &mut cfg);
         dev.rw_dev_config(RWOp::Read(&mut ro));
         assert_eq!(&cfg[0..6], &mac);
-        assert_eq!(
-            u16::from_le_bytes([cfg[6], cfg[7]]),
-            VIRTIO_NET_S_LINK_UP
-        );
+        assert_eq!(u16::from_le_bytes([cfg[6], cfg[7]]), VIRTIO_NET_S_LINK_UP);
 
         // Byte-by-byte MAC reads (as performed by Linux virtio-net) and 2-byte
         // status read via Modern BAR2 device config region (offset PAGE_SIZE).
@@ -1149,16 +1138,10 @@ mod test {
         h.wait_rx_used(1);
         let elem = h.rx_writer.read_used_elem(&h.mem_acc, 0);
         assert_eq!(elem.id, u32::from(d_rx));
-        assert_eq!(
-            elem.len as usize,
-            VIRTIO_NET_HDR_LEN_LEGACY + frame1.len()
-        );
+        assert_eq!(elem.len as usize, VIRTIO_NET_HDR_LEN_LEGACY + frame1.len());
 
-        let guest_data = h.rx_writer.read_desc_data(
-            &h.mem_acc,
-            d_rx,
-            elem.len as usize,
-        );
+        let guest_data =
+            h.rx_writer.read_desc_data(&h.mem_acc, d_rx, elem.len as usize);
         assert_eq!(&guest_data[..VIRTIO_NET_HDR_LEN_LEGACY], &[0u8; 10]);
         assert_eq!(&guest_data[VIRTIO_NET_HDR_LEN_LEGACY..], frame1.as_slice());
 
@@ -1200,11 +1183,8 @@ mod test {
         assert_eq!(elem2.id, u32::from(d_rx2));
         assert_eq!(elem2.len as usize, VIRTIO_NET_HDR_LEN_V1 + frame2.len());
 
-        let guest_data2 = h.rx_writer.read_desc_data(
-            &h.mem_acc,
-            d_rx2,
-            elem2.len as usize,
-        );
+        let guest_data2 =
+            h.rx_writer.read_desc_data(&h.mem_acc, d_rx2, elem2.len as usize);
         assert_eq!(&guest_data2[..VIRTIO_NET_HDR_LEN_V1], &[0u8; 12]);
         assert_eq!(&guest_data2[VIRTIO_NET_HDR_LEN_V1..], frame2.as_slice());
 
@@ -1233,11 +1213,8 @@ mod test {
 
         h.wait_rx_used(1);
         let elem = h.rx_writer.read_used_elem(&h.mem_acc, 0);
-        let guest_data = h.rx_writer.read_desc_data(
-            &h.mem_acc,
-            d_rx,
-            elem.len as usize,
-        );
+        let guest_data =
+            h.rx_writer.read_desc_data(&h.mem_acc, d_rx, elem.len as usize);
         assert_eq!(&guest_data[VIRTIO_NET_HDR_LEN_LEGACY..], frame.as_slice());
 
         h.dev.pause();

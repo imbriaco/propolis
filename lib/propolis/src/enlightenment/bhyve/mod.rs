@@ -54,8 +54,16 @@ impl BhyveGuestInterface {
     /// features may require support from the kernel vmm component and so this
     /// may fail if running on a version without the required capabilities.
     pub fn with_features(features: Features) -> std::io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
         if features.ext_msi_dest_id {
             if bhyve_api::api_version()? < bhyve_api::ApiVersion::V21 {
+                return Err(std::io::ErrorKind::Unsupported.into());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if features.ext_msi_dest_id {
+            let kvm = kvm_api::KvmFd::open()?;
+            if kvm.check_extension(kvm_api::KVM_CAP_X2APIC_API)? <= 0 {
                 return Err(std::io::ErrorKind::Unsupported.into());
             }
         }

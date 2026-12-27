@@ -75,12 +75,27 @@ This is a living document tracking the architectural design, tradeoffs, and impl
 
 ---
 
+### D9: Selective Userspace MSR Filtering for Hyper-V Enlightenments
+- **Context**: KVM handles architectural x86 MSRs in-kernel (injecting `#GP` for unimplemented MSRs as real CPUs do). Propolis's `HyperV` enlightenment emulates Hyper-V MSRs (`0x4000_0000..=0x4000_0021`) in userspace via `Enlightenment::rdmsr`/`wrmsr`.
+- **Decision**: Enable `KVM_CAP_X86_USER_SPACE_MSR` with `KVM_MSR_EXIT_REASON_FILTER` on VM creation, and when `HyperV::attach()` runs, install a `KVM_X86_SET_MSR_FILTER` (`KVM_MSR_FILTER_DEFAULT_ALLOW`) denying only `0x4000_0000..=0x4000_00ff` (256 MSRs) so only Hyper-V MSRs trap to userspace while standard MSRs remain fast and architecturally accurate in-kernel.
+
+### D10: PIIX3/ACPI Reset Port `0xcf9` & Reset State Capture
+- **Context**: Propolis's FADT advertises `reset_reg = 0xcf9` (`PORT_ACPI_RESET_ADDR`), which falls inside `0xcf8..=0xcfb` (`PORT_PCI_CONFIG_ADDR`). On reboot (`Machine::reinitialize()`), KVM's in-kernel PIC, IOAPIC, PIT2, and per-vCPU `sregs`/`lapic` must be returned to architectural reset state without wiping RTC CMOS NVRAM (which stores guest RAM sizing).
+- **Decision**:
+  - Intercept 1-byte writes at offset 1 (`0xcf9`) in `I440FxHostBridge::pio_rw()` and pulse `self.pin_reset` when bit 2 (`RCPU`) is set.
+  - Capture fresh KVM PIC/IOAPIC/PIT2 state right after VM creation and fresh `sregs`/`lapic` right after vCPU creation; restore them in `reinit()` and `reboot_state()` while preserving RTC CMOS NVRAM.
+
+### D11: Linux Build Note (OpenSSL 3 on Hosts with OpenSSL 4)
+- On newer Linux distributions shipping OpenSSL 4 as default `/usr/include/openssl`, `openssl-sys 0.9.107` (pulled in by `omicron`/`crucible` for `propolis-server`) requires pointing at OpenSSL 3 headers/libs (e.g., `PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig` or `OPENSSL_INCLUDE_DIR=/usr/include/openssl-3 OPENSSL_LIB_DIR=/usr/lib/openssl-3`).
+
+---
+
 ## Implementation Progress
 
 - [x] Step 1: `crates/kvm-api` crate with full x86_64 bindings & ABI tests
-- [ ] Step 2: KVM backend in `lib/propolis/src/vmm/` (hdl, mem, machine, time)
-- [ ] Step 3: KVM backend in `lib/propolis/src/vcpu.rs` & `exits.rs` (execution, regs, CPUID, migration)
-- [ ] Step 4: Userspace RTC, PM timer, HPET & KVM in-kernel PIC/IOAPIC/PIT state migration
+- [x] Step 2: KVM backend in `lib/propolis/src/vmm/` (hdl, mem, machine, time)
+- [x] Step 3: KVM backend in `lib/propolis/src/vcpu.rs` & `exits.rs` (execution, regs, CPUID, migration)
+- [x] Step 4: Userspace RTC, PM timer, HPET & KVM in-kernel PIC/IOAPIC/PIT state migration
 - [x] Step 5: Linux `pbind`, `cpuid-utils`, `vsock` epoll poller, and `virtio-tap`
 - [ ] Step 6: `propolis-standalone` and `propolis-server` Linux KVM integration
 - [ ] Step 7: End-to-end verification (unit tests, real KVM guest boots, SMP, devices, snapshots)

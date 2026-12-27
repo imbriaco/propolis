@@ -4,20 +4,24 @@
 
 //! Module responsible for communicating with the kernel's VMM.
 //!
-//! Responsible for both issuing commands to the bhyve
-//! kernel controller to create and destroy VMs.
+//! On illumos, communicates with the bhyve kernel controller (`/dev/vmmctl`)
+//! and per-VM device (`/dev/vmm/{name}`).
 //!
-//! Additionally, contains a wrapper struct ([`VmmHdl`])
-//! for encapsulating commands to the underlying kernel
-//! object which represents a single VM.
+//! On Linux, communicates with `/dev/kvm` via `kvm_api`.
 
 use std::fs::File;
-use std::io::{Error, ErrorKind, Result, Write};
+#[cfg(not(target_os = "linux"))]
+use std::io::Write;
+use std::io::{Error, ErrorKind, Result};
+#[cfg(not(target_os = "linux"))]
 use std::os::raw::c_void;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(target_os = "linux"))]
 use crate::common::PAGE_SIZE;
 use crate::vmm::mem::Prot;
 
@@ -37,14 +41,7 @@ pub struct CreateOpts {
 }
 
 /// Creates a new virtual machine with the provided `name`.
-///
-/// Operates on the bhyve controller object at `/dev/vmmctl`,
-/// which acts as an interface to the kernel module, and opens
-/// an object at `/dev/vmm/{name}`.
-///
-/// # Arguments
-/// - `name`: The name of the VM to create.
-/// - `opts`: Creation options (detailed in `CreateOpts`)
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn create_vm(name: &str, opts: CreateOpts) -> Result<VmmHdl> {
     let ctl = bhyve_api::VmmCtlFd::open()?;
 
@@ -84,6 +81,19 @@ pub(crate) fn create_vm(name: &str, opts: CreateOpts) -> Result<VmmHdl> {
     })
 }
 
+/// Creates a new KVM virtual machine on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_vm(name: &str, opts: CreateOpts) -> Result<VmmHdl> {
+    let kvm = super::kvm::KvmVm::create(opts)?;
+    Ok(VmmHdl {
+        kvm: Some(kvm),
+        destroyed: AtomicBool::new(false),
+        name: name.to_string(),
+        #[cfg(test)]
+        test_file: None,
+    })
+}
+
 /// A wrapper around a file which must uphold the guarantee that the underlying
 /// structure may not be truncated.
 pub struct VmmFile(File);
@@ -105,6 +115,7 @@ impl VmmFile {
 }
 
 /// A handle to an existing virtual machine monitor.
+#[cfg(not(target_os = "linux"))]
 pub struct VmmHdl {
     pub(super) inner: bhyve_api::VmmFd,
     destroyed: AtomicBool,
@@ -114,6 +125,20 @@ pub struct VmmHdl {
     /// Track if this VmmHdl belongs to a wholly fictitious Instance/Machine.
     is_test_hdl: bool,
 }
+
+/// A handle to an existing KVM virtual machine monitor on Linux.
+#[cfg(target_os = "linux")]
+pub struct VmmHdl {
+    pub(crate) kvm: Option<Arc<super::kvm::KvmVm>>,
+    destroyed: AtomicBool,
+    #[allow(dead_code)]
+    name: String,
+
+    #[cfg(test)]
+    test_file: Option<File>,
+}
+
+#[cfg(not(target_os = "linux"))]
 impl VmmHdl {
     /// Accesses the raw file descriptor behind the VMM.
     pub fn fd(&self) -> RawFd {
@@ -158,12 +183,6 @@ impl VmmHdl {
         self.inner.api_version()
     }
 
-    /// Allocate a memory segment within the VM.
-    ///
-    /// # Arguments
-    /// - `segid`: The segment ID of the requested memory.
-    /// - `size`: The size of the memory region, in bytes.
-    /// - `segname`: The (optional) name of the memory segment.
     pub fn create_memseg(
         &self,
         segid: i32,
@@ -184,15 +203,6 @@ impl VmmHdl {
         unsafe { self.ioctl(bhyve_api::VM_ALLOC_MEMSEG, &mut seg) }
     }
 
-    /// Maps a memory segment within the guest address space.
-    ///
-    /// # Arguments
-    /// - `segid`: The segment ID to be mapped.
-    /// - `gpa`: The "Guest Physical Address" to be mapped.
-    /// - `len`: The length of the mapping, in bytes. Must be page aligned.
-    /// - `segoff`: Offset within the `gpa` where the mapping should occur.
-    /// Must be page aligned.
-    /// - `prot`: Memory protections to apply to the guest mapping.
     pub fn map_memseg(
         &self,
         segid: i32,
@@ -214,9 +224,6 @@ impl VmmHdl {
         unsafe { self.ioctl(bhyve_api::VM_MMAP_MEMSEG, &mut map) }
     }
 
-    /// Looks up a segment by `segid` and returns the offset
-    /// within the guest's address virtual address space where
-    /// it is mapped.
     pub fn devmem_offset(&self, segid: i32) -> Result<usize> {
         let mut devoff = bhyve_api::vm_devmem_offset { segid, offset: 0 };
         unsafe {
@@ -227,14 +234,6 @@ impl VmmHdl {
         Ok(devoff.offset as usize)
     }
 
-    /// Tracks dirty pages in the guest's physical address space, clearing any
-    /// dirty bits set on pages in the tracked range.
-    ///
-    /// # Arguments:
-    /// - `start_gpa`: The start of the guest physical address range to track.
-    /// Must be page aligned.
-    /// - `bitmap`: A mutable bitmap of dirty pages, one bit per guest PFN
-    /// relative to `start_gpa`.
     pub fn track_dirty_pages(
         &self,
         start_gpa: u64,
@@ -248,24 +247,6 @@ impl VmmHdl {
         unsafe { self.ioctl(bhyve_api::VM_TRACK_DIRTY_PAGES, &mut tracker) }
     }
 
-    /// Set the dirty bits on pages in the guest's physical address space.
-    ///
-    /// This method takes a bitmap in which each bit represents a page. For each
-    /// bit that's set in the bitmap, the corresponding guest page will have its
-    /// dirty bit set.
-    ///
-    /// # Arguments:
-    /// - `start_gpa`: The start of the guest physical address range to track.
-    ///   Must be page aligned.
-    /// - `bitmap`: A bitmap indicating which pages to set dirty bits for, one
-    ///   bit per guest PFN relative to `start_gpa`.
-    ///
-    /// # Supported Bhyve Versions
-    ///
-    /// This method is only available on bhyve [v17](bhyve_api::ApiVersion::V17)
-    /// and later. If the bhyve API version is older than that, this method will
-    /// return an error. The [`VmmHdl::can_npt_operate`] method returns `true`
-    /// if this method is supported.
     pub fn set_dirty_pages(&self, start_gpa: u64, bitmap: &[u8]) -> Result<()> {
         if !self.can_npt_operate() {
             return Err(Error::new(
@@ -284,27 +265,20 @@ impl VmmHdl {
         unsafe { self.ioctl(bhyve_api::VM_NPT_OPERATION, &mut npt_op) }
     }
 
-    /// Returns `true` if  the current bhyve version supports the
-    /// `VM_NPT_OPERATION` ioctl, used by [`VmmHdl::set_dirty_pages`] method.
     pub fn can_npt_operate(&self) -> bool {
         self.api_version()
             .map(|v| v >= bhyve_api::ApiVersion::V17)
-            // If we couldn't read the Bhyve API version, assume the operation
-            // is unsupported.
             .unwrap_or(false)
     }
 
-    /// Issues a request to update the virtual RTC time.
     pub fn rtc_settime(&self, time: Duration) -> Result<()> {
         self.inner.rtc_settime(time)
     }
-    /// Writes to the registers within the RTC device.
     pub fn rtc_write(&self, offset: u8, value: u8) -> Result<()> {
         let mut data =
             bhyve_api::vm_rtc_data { offset: i32::from(offset), value };
         unsafe { self.ioctl(bhyve_api::VM_RTC_WRITE, &mut data) }
     }
-    /// Reads from the registers within the RTC device.
     pub fn rtc_read(&self, offset: u8) -> Result<u8> {
         let mut data =
             bhyve_api::vm_rtc_data { offset: i32::from(offset), value: 0 };
@@ -314,10 +288,6 @@ impl VmmHdl {
         Ok(data.value)
     }
 
-    /// Asserts the requested IRQ for the virtual interrupt controller.
-    ///
-    /// `pic_irq` sends a request to the legacy 8259 PIC.
-    /// `ioapic_irq` (if supplied) sends a request to the IOAPIC.
     pub fn isa_assert_irq(
         &self,
         pic_irq: u8,
@@ -329,7 +299,6 @@ impl VmmHdl {
         };
         unsafe { self.ioctl(bhyve_api::VM_ISA_ASSERT_IRQ, &mut data) }
     }
-    /// Deasserts the requested IRQ.
     pub fn isa_deassert_irq(
         &self,
         pic_irq: u8,
@@ -341,7 +310,6 @@ impl VmmHdl {
         };
         unsafe { self.ioctl(bhyve_api::VM_ISA_DEASSERT_IRQ, &mut data) }
     }
-    /// Pulses the requested IRQ, turning it on then off.
     pub fn isa_pulse_irq(
         &self,
         pic_irq: u8,
@@ -411,11 +379,6 @@ impl VmmHdl {
         unsafe { self.ioctl(bhyve_api::VM_SUSPEND, &mut data) }
     }
 
-    /// Query the number of vCPU IDs the kernel VMM supports for this VM. Valid
-    /// vCPU IDs are in `0..max_vcpus()`.
-    ///
-    /// bhyve allocates vCPUs lazily, by ID, on first use, so a VM may use any
-    /// (possibly sparse) set of IDs below this limit.
     pub fn max_vcpus(&self) -> Result<u16> {
         let mut topo = bhyve_api::vm_cpu_topology::default();
         unsafe { self.ioctl(bhyve_api::VM_GET_TOPOLOGY, &mut topo) }?;
@@ -430,35 +393,23 @@ impl VmmHdl {
         unsafe { self.ioctl(bhyve_api::VM_REINIT, &mut data) }
     }
 
-    /// Pause device emulation logic for the instance (such as timers, etc).
-    /// This allows a consistent snapshot to be taken or loaded.
     pub fn pause(&self) -> Result<()> {
         self.ioctl_usize(bhyve_api::VM_PAUSE, 0)
     }
 
-    /// Resume device emulation logic from a prior [VmmHdl::pause] call.
     pub fn resume(&self) -> Result<()> {
         self.ioctl_usize(bhyve_api::VM_RESUME, 0)
     }
 
-    /// Destroys the VMM.
-    // TODO: Should this take "mut self", to consume the object?
     pub fn destroy(&self) -> Result<()> {
         if self.destroyed.swap(true, Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::NotFound, "already destroyed"));
         }
 
-        // Attempt destruction via the handle (rather than going through vmmctl)
-        // This is done through the [ioctl_usize] helper rather than
-        // [Self::ioctl_usize], since the latter rejects attempted operations
-        // after `destroyed` is set.
         if let Ok(_) = self.inner.ioctl_usize(bhyve_api::VM_DESTROY_SELF, 0) {
             return Ok(());
         }
 
-        // If that failed (which may occur on older platforms without
-        // self-destruction), then fall back to performing the destroy through
-        // the vmmctl device.
         let ctl = bhyve_api::VmmCtlFd::open()?;
         ctl.vm_destroy(self.name.as_bytes()).or_else(|e| match e.kind() {
             ErrorKind::NotFound => Ok(()),
@@ -466,7 +417,6 @@ impl VmmHdl {
         })
     }
 
-    /// Set whether instance should auto-destruct when closed
     pub fn set_autodestruct(&self, enable_autodestruct: bool) -> Result<()> {
         self.ioctl_usize(
             bhyve_api::VM_SET_AUTODESTRUCT,
@@ -483,7 +433,306 @@ impl VmmHdl {
     }
 }
 
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+impl VmmHdl {
+    fn check_live(&self) -> Result<Option<&Arc<super::kvm::KvmVm>>> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return Err(Error::new(ErrorKind::NotFound, "instance destroyed"));
+        }
+        Ok(self.kvm.as_ref())
+    }
+
+    pub(crate) fn kvm_vm(&self) -> Result<Option<&Arc<super::kvm::KvmVm>>> {
+        self.check_live()
+    }
+
+    /// Accesses the raw file descriptor behind the VMM.
+    pub fn fd(&self) -> RawFd {
+        if let Some(ref kvm) = self.kvm {
+            return kvm.vm_fd.as_raw_fd();
+        }
+        #[cfg(test)]
+        if let Some(ref f) = self.test_file {
+            return f.as_raw_fd();
+        }
+        -1
+    }
+
+    /// Query the API version exposed by the kernel VMM.
+    pub fn api_version(&self) -> Result<u32> {
+        if self.kvm.is_some() {
+            Ok(kvm_api::KVM_API_VERSION)
+        } else {
+            Ok(kvm_api::KVM_API_VERSION)
+        }
+    }
+
+    /// Allocate a memory segment (no-op on KVM; handled in `PhysMap`).
+    pub fn create_memseg(
+        &self,
+        _segid: i32,
+        _size: usize,
+        _segname: Option<&str>,
+    ) -> Result<()> {
+        let _ = self.check_live()?;
+        Ok(())
+    }
+
+    /// Map a memory segment (handled via `register_kvm_memslot` on KVM).
+    pub fn map_memseg(
+        &self,
+        _segid: i32,
+        _gpa: usize,
+        _len: usize,
+        _segoff: usize,
+        _prot: Prot,
+    ) -> Result<()> {
+        let _ = self.check_live()?;
+        Ok(())
+    }
+
+    pub fn devmem_offset(&self, _segid: i32) -> Result<usize> {
+        let _ = self.check_live()?;
+        Ok(0)
+    }
+
+    pub(crate) fn register_kvm_memslot(
+        &self,
+        segid: i32,
+        gpa: usize,
+        size: usize,
+        userspace_addr: usize,
+        is_rom: bool,
+    ) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.register_memslot(segid, gpa, size, userspace_addr, is_rom)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unregister_kvm_memslots(&self) {
+        if let Some(ref kvm) = self.kvm {
+            kvm.unregister_all_memslots();
+        }
+    }
+
+    pub fn track_dirty_pages(
+        &self,
+        start_gpa: u64,
+        bitmap: &mut [u8],
+    ) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.track_dirty_pages(start_gpa, bitmap)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_dirty_pages(&self, start_gpa: u64, bitmap: &[u8]) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.set_dirty_pages(start_gpa, bitmap)?;
+        }
+        Ok(())
+    }
+
+    pub fn can_npt_operate(&self) -> bool {
+        true
+    }
+
+    pub fn rtc_settime(&self, time: Duration) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.rtc.lock().unwrap().set_time(time);
+        }
+        Ok(())
+    }
+
+    pub fn rtc_write(&self, offset: u8, value: u8) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.rtc.lock().unwrap().write_cmos(offset, value);
+        }
+        Ok(())
+    }
+
+    pub fn rtc_read(&self, offset: u8) -> Result<u8> {
+        if let Some(kvm) = self.check_live()? {
+            Ok(kvm.rtc.lock().unwrap().read_cmos(offset))
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub(crate) fn rtc_pio_rw(&self, port: u16, rwo: crate::common::RWOp) {
+        if let Some(ref kvm) = self.kvm {
+            kvm.rtc.lock().unwrap().pio_rw(port, rwo);
+        }
+    }
+
+    pub(crate) fn pmtimer_read_u32(&self) -> u32 {
+        if let Some(ref kvm) = self.kvm {
+            kvm.pmtimer.lock().unwrap().read_u32()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn hpet_mmio_rw(&self, rwo: crate::common::RWOp) {
+        if let Some(ref kvm) = self.kvm {
+            kvm.hpet.lock().unwrap().mmio_rw(rwo);
+        }
+    }
+
+    pub(crate) fn enable_hyperv_msr_exits(&self) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.enable_hyperv_msr_exits()?;
+        }
+        Ok(())
+    }
+
+    pub fn isa_assert_irq(
+        &self,
+        pic_irq: u8,
+        ioapic_irq: Option<u8>,
+    ) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.isa_irq_line(pic_irq, ioapic_irq, true)?;
+        }
+        Ok(())
+    }
+
+    pub fn isa_deassert_irq(
+        &self,
+        pic_irq: u8,
+        ioapic_irq: Option<u8>,
+    ) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.isa_irq_line(pic_irq, ioapic_irq, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn isa_pulse_irq(
+        &self,
+        pic_irq: u8,
+        ioapic_irq: Option<u8>,
+    ) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.isa_irq_line(pic_irq, ioapic_irq, true)?;
+            kvm.isa_irq_line(pic_irq, ioapic_irq, false)?;
+        }
+        Ok(())
+    }
+
+    #[allow(unused)]
+    pub fn isa_set_trigger_mode(
+        &self,
+        _vec: u8,
+        _level_mode: bool,
+    ) -> Result<()> {
+        let _ = self.check_live()?;
+        Ok(())
+    }
+
+    #[allow(unused)]
+    pub fn ioapic_assert_irq(&self, irq: u8) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.vm_fd.irq_line(u32::from(irq), true)?;
+        }
+        Ok(())
+    }
+
+    #[allow(unused)]
+    pub fn ioapic_deassert_irq(&self, irq: u8) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.vm_fd.irq_line(u32::from(irq), false)?;
+        }
+        Ok(())
+    }
+
+    #[allow(unused)]
+    pub fn ioapic_pulse_irq(&self, irq: u8) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.vm_fd.irq_line(u32::from(irq), true)?;
+            kvm.vm_fd.irq_line(u32::from(irq), false)?;
+        }
+        Ok(())
+    }
+
+    #[allow(unused)]
+    pub fn ioapic_pin_count(&self) -> Result<u8> {
+        let _ = self.check_live()?;
+        Ok(kvm_api::KVM_IOAPIC_NUM_PINS as u8)
+    }
+
+    pub fn lapic_msi(&self, addr: u64, msg: u64) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.lapic_msi(addr, msg)?;
+        }
+        Ok(())
+    }
+
+    pub fn pmtmr_locate(&self, port: u16) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.pmtimer.lock().unwrap().locate(port);
+        }
+        Ok(())
+    }
+
+    pub fn suspend(
+        &self,
+        how: bhyve_api::vm_suspend_how,
+        source: Option<i32>,
+    ) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.suspend(how, source)?;
+        }
+        Ok(())
+    }
+
+    pub fn max_vcpus(&self) -> Result<u16> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.max_vcpus()
+        } else {
+            Ok(255)
+        }
+    }
+
+    pub fn reinit(&self, _force_suspend: bool) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.reinit()?;
+        }
+        Ok(())
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.pause()?;
+        }
+        Ok(())
+    }
+
+    pub fn resume(&self) -> Result<()> {
+        if let Some(kvm) = self.check_live()? {
+            kvm.resume()?;
+        }
+        Ok(())
+    }
+
+    pub fn destroy(&self) -> Result<()> {
+        if self.destroyed.swap(true, Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::NotFound, "already destroyed"));
+        }
+        if let Some(ref kvm) = self.kvm {
+            kvm.kick_all_vcpus();
+        }
+        Ok(())
+    }
+
+    pub fn set_autodestruct(&self, _enable_autodestruct: bool) -> Result<()> {
+        let _ = self.check_live()?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
 impl VmmHdl {
     /// Build a VmmHdl instance suitable for unit tests, but nothing else, since
     /// it will not be backed by any real vmm resources.
@@ -501,6 +750,24 @@ impl VmmHdl {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl VmmHdl {
+    /// Build a VmmHdl instance suitable for unit tests, backed by a tempfile
+    /// rather than `/dev/kvm`.
+    pub(crate) fn new_test(mem_size: usize) -> Result<Self> {
+        use tempfile::tempfile;
+        let fp = tempfile()?;
+        fp.set_len(mem_size as u64).unwrap();
+        Ok(Self {
+            kvm: None,
+            destroyed: AtomicBool::new(false),
+            name: "TEST-ONLY VMM INSTANCE".to_string(),
+            test_file: Some(fp),
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn query_reservoir() -> Result<bhyve_api::vmm_resv_query> {
     let ctl = bhyve_api::VmmCtlFd::open()?;
     let mut data = bhyve_api::vmm_resv_query::default();
@@ -508,6 +775,15 @@ pub fn query_reservoir() -> Result<bhyve_api::vmm_resv_query> {
     Ok(data)
 }
 
+#[cfg(target_os = "linux")]
+pub fn query_reservoir() -> Result<bhyve_api::vmm_resv_query> {
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        "VMM memory reservoir is not used on Linux KVM",
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn page_bitmap_len(bitmap: &[u8]) -> usize {
     bitmap.len() * 8 * PAGE_SIZE
 }

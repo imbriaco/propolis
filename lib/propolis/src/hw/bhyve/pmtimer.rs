@@ -24,6 +24,11 @@ impl BhyvePmTimer {
             inner: Mutex::new(Inner { ioport, attached_ioport: None }),
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_u32(&self) -> u32 {
+        self.hdl.pmtimer_read_u32()
+    }
     fn update_attachment(&self) {
         let mut inner = self.inner.lock().unwrap();
 
@@ -103,6 +108,7 @@ pub mod migrate {
         pub start_time: i64,
     }
     impl PmTimerV1 {
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
             let vdi = hdl
                 .data_op(bhyve_api::VDC_PM_TIMER, 1)
@@ -116,6 +122,17 @@ pub mod migrate {
             })
         }
 
+        #[cfg(target_os = "linux")]
+        pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                let boot = kvm.boot_hrtime();
+                Ok(kvm.pmtimer.lock().unwrap().export(boot))
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
             let vdi = bhyve_api::vdi_pm_timer_v1 {
                 vpt_time_base: self.start_time,
@@ -123,6 +140,15 @@ pub mod migrate {
                 vpt_ioport: 0,
             };
             hdl.data_op(bhyve_api::VDC_PM_TIMER, 1).write(&vdi)?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                let boot = kvm.boot_hrtime();
+                kvm.pmtimer.lock().unwrap().import(self, boot);
+            }
             Ok(())
         }
     }

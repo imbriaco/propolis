@@ -65,9 +65,8 @@ struct Wakeup {
 
 impl Wakeup {
     fn new() -> std::io::Result<Self> {
-        let fd = unsafe {
-            libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)
-        };
+        let fd =
+            unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -501,10 +500,8 @@ impl VsockPoller {
             // from the peer.
             self.send_conn_rst(key);
         } else if start_quiesce {
-            self.quiescing.push_back(ClosingConn {
-                key,
-                started: Instant::now(),
-            });
+            self.quiescing
+                .push_back(ClosingConn { key, started: Instant::now() });
         }
     }
 
@@ -604,8 +601,7 @@ impl VsockPoller {
                 // peer's credit info.
                 let old_credit = conn.peer_credit();
                 conn.update_peer_credit(&packet.header);
-                let credit_restored =
-                    old_credit == 0 && conn.peer_credit() > 0;
+                let credit_restored = old_credit == 0 && conn.peer_credit() > 0;
 
                 match packet_op {
                     VsockPacketOp::Reset => {

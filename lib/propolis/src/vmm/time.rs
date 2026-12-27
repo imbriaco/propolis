@@ -77,6 +77,7 @@ impl From<VmTimeData> for bhyve_api::vdi_time_info_v1 {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn import_time_data(
     hdl: &VmmHdl,
     time_info: VmTimeData,
@@ -87,12 +88,40 @@ pub fn import_time_data(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn import_time_data(
+    hdl: &VmmHdl,
+    time_info: VmTimeData,
+) -> std::io::Result<()> {
+    if let Some(kvm) = hdl.kvm_vm()? {
+        kvm.import_time_data(time_info)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn export_time_data(hdl: &VmmHdl) -> std::io::Result<VmTimeData> {
     let raw = hdl
         .data_op(bhyve_api::VDC_VMM_TIME, 1)
         .read::<bhyve_api::vdi_time_info_v1>()?;
 
     Ok(VmTimeData::from(raw))
+}
+
+#[cfg(target_os = "linux")]
+pub fn export_time_data(hdl: &VmmHdl) -> std::io::Result<VmTimeData> {
+    if let Some(kvm) = hdl.kvm_vm()? {
+        kvm.export_time_data()
+    } else {
+        Ok(VmTimeData {
+            guest_freq: 1_000_000_000,
+            guest_tsc: 0,
+            hrtime: super::kvm::devices::host_monotonic_ns(),
+            hres_sec: 0,
+            hres_ns: 0,
+            boot_hrtime: 0,
+        })
+    }
 }
 
 /// Returns the current host hrtime and wall clock time

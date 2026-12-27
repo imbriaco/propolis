@@ -110,6 +110,7 @@ pub mod migrate {
     }
 
     impl AtPicV1 {
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
             let vdi = hdl
                 .data_op(bhyve_api::VDC_ATPIC, 1)
@@ -118,10 +119,28 @@ pub mod migrate {
             Ok(vdi.into())
         }
 
+        #[cfg(target_os = "linux")]
+        pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                kvm.read_pic()
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
             hdl.data_op(bhyve_api::VDC_ATPIC, 1)
                 .write::<bhyve_api::vdi_atpic_v1>(&self.into())?;
 
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                kvm.write_pic(&self)?;
+            }
             Ok(())
         }
     }

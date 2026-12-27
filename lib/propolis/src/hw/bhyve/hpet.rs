@@ -114,6 +114,7 @@ pub mod migrate {
     }
 
     impl HpetV1 {
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
             let vdi = hdl
                 .data_op(bhyve_api::VDC_HPET, 1)
@@ -122,10 +123,30 @@ pub mod migrate {
             Ok(vdi.into())
         }
 
+        #[cfg(target_os = "linux")]
+        pub(super) fn read(hdl: &vmm::VmmHdl) -> std::io::Result<Self> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                let boot = kvm.boot_hrtime();
+                Ok(kvm.hpet.lock().unwrap().export(boot))
+            } else {
+                Ok(Self::default())
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
             hdl.data_op(bhyve_api::VDC_HPET, 1)
                 .write::<bhyve_api::vdi_hpet_v1>(&self.into())?;
 
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn write(self, hdl: &vmm::VmmHdl) -> std::io::Result<()> {
+            if let Some(kvm) = hdl.kvm_vm()? {
+                let boot = kvm.boot_hrtime();
+                kvm.hpet.lock().unwrap().import(self, boot);
+            }
             Ok(())
         }
     }
