@@ -1267,6 +1267,7 @@ pub mod migrate {
             })
         }
 
+        #[cfg(not(target_os = "linux"))]
         fn write(self, vcpu: &Vcpu) -> Result<()> {
             vcpu.set_reg(vm_reg_name::VM_REG_GUEST_CR0, self.cr0)?;
             vcpu.set_reg(vm_reg_name::VM_REG_GUEST_CR2, self.cr2)?;
@@ -1274,6 +1275,14 @@ pub mod migrate {
             vcpu.set_reg(vm_reg_name::VM_REG_GUEST_CR4, self.cr4)?;
             vcpu.set_reg(vm_reg_name::VM_REG_GUEST_EFER, self.efer)?;
             vcpu.set_reg(vm_reg_name::VM_REG_GUEST_XCR0, self.xcr0)?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, vcpu: &Vcpu) -> Result<()> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.write_ctrl_regs_v1(self)?;
+            }
             Ok(())
         }
     }
@@ -1350,6 +1359,7 @@ pub mod migrate {
             Ok(Self { cs, ds, es, fs, gs, ss, gdtr, idtr, ldtr, tr })
         }
 
+        #[cfg(not(target_os = "linux"))]
         fn write(self, vcpu: &Vcpu) -> Result<()> {
             let (cs, css) = self.cs.into();
             vcpu.set_segreg(vm_reg_name::VM_REG_GUEST_CS, &cs)?;
@@ -1388,6 +1398,14 @@ pub mod migrate {
             let (tr, trs) = self.tr.into();
             vcpu.set_segreg(vm_reg_name::VM_REG_GUEST_TR, &tr)?;
             vcpu.set_reg(vm_reg_name::VM_REG_GUEST_TR, trs.into())?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn write(self, vcpu: &Vcpu) -> Result<()> {
+            if let Some(kvm) = vcpu.hdl.kvm_vm()? {
+                kvm.get_or_create_vcpu(vcpu.id)?.write_seg_regs_v1(self)?;
+            }
             Ok(())
         }
     }

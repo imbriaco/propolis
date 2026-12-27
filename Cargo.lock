@@ -1261,6 +1261,7 @@ version = "0.0.0"
 dependencies = [
  "bhyve_api 0.0.0",
  "bitflags 2.9.4",
+ "kvm_api",
  "propolis_api_types 0.0.0",
  "propolis_types 0.0.0",
  "proptest",
@@ -4304,6 +4305,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm_api"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "lab"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6824,6 +6832,7 @@ dependencies = [
  "iddqd 0.3.18",
  "ispf",
  "itertools 0.13.0",
+ "kvm_api",
  "lazy_static",
  "libc",
  "libloading",

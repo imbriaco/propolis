@@ -34,7 +34,10 @@ use crate::exits::{
     MmioWriteReq, Suspend, SuspendDetail, SvmDetail, VmEntry, VmExit,
     VmExitKind,
 };
-use crate::vcpu::migrate::{FpuStateV1, LapicV1, MsrEntry, VcpuRunStateV1};
+use crate::vcpu::migrate::{
+    FpuStateV1, LapicV1, MsrEntry, VcpuCtrlRegsV1, VcpuRunStateV1,
+    VcpuSegRegsV1,
+};
 use crate::vcpu::GetCpuidError;
 
 use super::devices::{host_monotonic_ns, lapic_from_kvm, lapic_to_kvm};
@@ -341,7 +344,12 @@ impl KvmVcpu {
         }
 
         match res {
-            Err(e) if e.raw_os_error() == Some(libc::EINTR) => {
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINTR) | Some(libc::EAGAIN)
+                ) =>
+            {
                 if let Some(detail) = vm.suspend_detail() {
                     return Ok(VmExit {
                         rip: self.current_rip(),
@@ -612,7 +620,21 @@ impl KvmVcpu {
             | vm_reg_name::VM_REG_GUEST_LDTR => {
                 let mut sregs = self.fd.get_sregs()?;
                 match reg {
-                    vm_reg_name::VM_REG_GUEST_CR0 => sregs.cr0 = val,
+                    vm_reg_name::VM_REG_GUEST_CR0 => {
+                        sregs.cr0 = val;
+                        // Match x86 hardware: enabling CR0.PG while EFER.LME
+                        // is set activates long mode (EFER.LMA = 1); clearing
+                        // CR0.PG clears EFER.LMA.
+                        const CR0_PG: u64 = 1 << 31;
+                        const EFER_LME: u64 = 1 << 8;
+                        const EFER_LMA: u64 = 1 << 10;
+                        if sregs.cr0 & CR0_PG != 0 && sregs.efer & EFER_LME != 0
+                        {
+                            sregs.efer |= EFER_LMA;
+                        } else if sregs.cr0 & CR0_PG == 0 {
+                            sregs.efer &= !EFER_LMA;
+                        }
+                    }
                     vm_reg_name::VM_REG_GUEST_CR2 => sregs.cr2 = val,
                     vm_reg_name::VM_REG_GUEST_CR3 => sregs.cr3 = val,
                     vm_reg_name::VM_REG_GUEST_CR4 => sregs.cr4 = val,
@@ -1160,6 +1182,52 @@ impl KvmVcpu {
         self.fd.set_sregs(&sregs)?;
         let lapic = lapic_to_kvm(&state);
         self.fd.set_lapic(&lapic)
+    }
+
+    pub(crate) fn write_ctrl_regs_v1(
+        &self,
+        ctrl: VcpuCtrlRegsV1,
+    ) -> Result<()> {
+        let mut sregs = self.fd.get_sregs()?;
+        sregs.cr0 = ctrl.cr0;
+        sregs.cr2 = ctrl.cr2;
+        sregs.cr3 = ctrl.cr3;
+        sregs.cr4 = ctrl.cr4;
+        sregs.efer = ctrl.efer;
+        self.fd.set_sregs(&sregs)?;
+        if ctrl.xcr0 != 0 {
+            let mut xcrs = kvm_xcrs { nr_xcrs: 1, ..Default::default() };
+            xcrs.xcrs[0] = kvm_xcr { xcr: 0, reserved: 0, value: ctrl.xcr0 };
+            self.fd.set_xcrs(&xcrs)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_seg_regs_v1(&self, segs: VcpuSegRegsV1) -> Result<()> {
+        let mut sregs = self.fd.get_sregs()?;
+        let apply = |dst: &mut kvm_segment,
+                     src: &crate::vcpu::migrate::SegDesc| {
+            let desc = seg_desc {
+                base: src.base,
+                limit: src.limit,
+                access: src.access,
+            };
+            apply_seg_desc(dst, &desc);
+            dst.selector = src.selector;
+        };
+        apply(&mut sregs.cs, &segs.cs);
+        apply(&mut sregs.ds, &segs.ds);
+        apply(&mut sregs.es, &segs.es);
+        apply(&mut sregs.fs, &segs.fs);
+        apply(&mut sregs.gs, &segs.gs);
+        apply(&mut sregs.ss, &segs.ss);
+        apply(&mut sregs.ldt, &segs.ldtr);
+        apply(&mut sregs.tr, &segs.tr);
+        sregs.gdt.base = segs.gdtr.base;
+        sregs.gdt.limit = segs.gdtr.limit as u16;
+        sregs.idt.base = segs.idtr.base;
+        sregs.idt.limit = segs.idtr.limit as u16;
+        self.fd.set_sregs(&sregs)
     }
 }
 

@@ -203,9 +203,10 @@ impl KvmRtc {
         }
     }
 
-    pub(crate) fn pio_rw(&mut self, port: u16, rwo: RWOp) {
-        match port {
-            0x70 => match rwo {
+    pub(crate) fn pio_rw(&mut self, _port: u16, rwo: RWOp) {
+        match rwo.offset() {
+            // Port 0x70: CMOS index register (bit 7 is NMI disable)
+            0 => match rwo {
                 RWOp::Read(ro) => {
                     ro.write_u8(0xff);
                 }
@@ -213,7 +214,8 @@ impl KvmRtc {
                     self.addr = wo.read_u8() & 0x7f;
                 }
             },
-            0x71 => match rwo {
+            // Port 0x71: CMOS data register
+            1 => match rwo {
                 RWOp::Read(ro) => {
                     let val = self.read_reg(self.addr);
                     ro.write_u8(val);

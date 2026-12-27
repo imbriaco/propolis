@@ -123,12 +123,14 @@ impl KvmCpuid {
             if (0x4000_0000..=0x4000_FFFF).contains(&entry.function) {
                 continue;
             }
-            let subleaf =
-                if entry.flags & kvm_api::KVM_CPUID_FLAG_SIGNIFCANT_INDEX != 0 {
-                    Some(entry.index)
-                } else {
-                    None
-                };
+            let subleaf = if entry.flags
+                & kvm_api::KVM_CPUID_FLAG_SIGNIFCANT_INDEX
+                != 0
+            {
+                Some(entry.index)
+            } else {
+                None
+            };
             entries.insert(
                 (entry.function, subleaf),
                 CpuidValues {
@@ -443,8 +445,8 @@ mod test {
 
     fn assert_valid_xsave_subleaves(set: &CpuidSet) {
         let leaf1 = set.get(CpuidIdent::leaf(1)).expect("leaf 1 present");
-        let xsave = Leaf1Ecx::from_bits_retain(leaf1.ecx)
-            .contains(Leaf1Ecx::XSAVE);
+        let xsave =
+            Leaf1Ecx::from_bits_retain(leaf1.ecx).contains(Leaf1Ecx::XSAVE);
         if !xsave {
             return;
         }
