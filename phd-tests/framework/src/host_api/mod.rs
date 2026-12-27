@@ -6,6 +6,9 @@ cfg_if::cfg_if! {
     if #[cfg(target_os = "illumos")] {
         mod kvm;
         pub use kvm::*;
+    } else if #[cfg(target_os = "linux")] {
+        mod linux;
+        pub use linux::*;
     } else {
         mod stubs;
         pub use stubs::*;

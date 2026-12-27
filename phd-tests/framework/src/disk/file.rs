@@ -7,17 +7,20 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use propolis_client::instance_spec::{Component, FileStorageBackend};
 use std::num::NonZeroUsize;
-use tracing::{debug, error, warn};
+#[cfg(target_os = "illumos")]
+use tracing::warn;
+use tracing::{debug, error};
 use uuid::Uuid;
 
-use crate::{
-    disk::DeviceName, guest_os::GuestOsKind, zfs::ClonedFile as ZfsClonedFile,
-};
+#[cfg(target_os = "illumos")]
+use crate::zfs::ClonedFile as ZfsClonedFile;
+use crate::{disk::DeviceName, guest_os::GuestOsKind};
 
 /// Describes the method used to create the backing file for a file-backed disk.
 #[derive(Debug)]
 enum BackingFile {
     /// The disk is a ZFS clone of the original artifact.
+    #[cfg(target_os = "illumos")]
     Zfs(ZfsClonedFile),
 
     /// The disk is a hard copy of the original artifact.
@@ -26,13 +29,15 @@ enum BackingFile {
 
 impl BackingFile {
     /// Creates a new backing file from the artifact with the supplied
-    /// `artifact_path`. If possible, this routine will create a ZFS clone of
-    /// the dataset containing the file; otherwise it will fall back to creating
-    /// a hard copy of the original artifact.
+    /// `artifact_path`. On illumos, if possible, this routine will create a ZFS
+    /// clone of the dataset containing the file; otherwise (and on non-illumos
+    /// platforms such as Linux) it falls back to creating a copy of the
+    /// original artifact.
     fn create_from_source(
         artifact_path: &Utf8Path,
         data_dir: &Utf8Path,
     ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "illumos")]
         match ZfsClonedFile::create_from_path(artifact_path) {
             Ok(file) => return Ok(Self::Zfs(file)),
             Err(error) => warn!(
@@ -42,6 +47,7 @@ impl BackingFile {
             ),
         }
 
+        std::fs::create_dir_all(data_dir)?;
         let mut disk_path = data_dir.to_path_buf();
         disk_path.push(format!("{}.phd_disk", Uuid::new_v4()));
         debug!(
@@ -57,6 +63,7 @@ impl BackingFile {
     /// Yields the path to this disk's backing file.
     fn path(&self) -> Utf8PathBuf {
         match self {
+            #[cfg(target_os = "illumos")]
             BackingFile::Zfs(zfs) => zfs.path(),
             BackingFile::HardCopy(path) => path.clone(),
         }
@@ -66,14 +73,18 @@ impl BackingFile {
 impl Drop for BackingFile {
     fn drop(&mut self) {
         // ZFS clones are cleaned up by their own drop impls.
-        if let BackingFile::HardCopy(ref path) = self {
-            debug!(%path, "deleting hard copy of guest disk image");
-            if let Err(e) = std::fs::remove_file(path) {
-                error!(
-                    ?e,
-                    %path,
-                    "failed to delete hard copy of guest disk image"
-                );
+        match self {
+            #[cfg(target_os = "illumos")]
+            BackingFile::Zfs(_) => {}
+            BackingFile::HardCopy(ref path) => {
+                debug!(%path, "deleting hard copy of guest disk image");
+                if let Err(e) = std::fs::remove_file(path) {
+                    error!(
+                        ?e,
+                        %path,
+                        "failed to delete hard copy of guest disk image"
+                    );
+                }
             }
         }
     }

@@ -112,6 +112,31 @@ This is a living document tracking the architectural design, tradeoffs, and impl
   - `propolis-standalone` supports `"pci-virtio-tap"` backed by `PciVirtioTap` (`/dev/net/tun` with `IFF_TAP | IFF_NO_PI`), plus `--start-immediately` / `--no-wait-console` for non-interactive/automated runs.
   - `propolis-server`'s `initialize_network_devices()` uses `PciVirtioTap` under `#[cfg(target_os = "linux")]` (deriving a deterministic locally-administered unicast MAC from `interface_id`) while preserving `PciVirtioViona` on illumos.
 
+### D17: Deferred `KVM_NMI` Delivery on the vCPU Thread
+- **Context**: Calling `ioctl(vcpu_fd, KVM_NMI)` directly from a non-vCPU thread (such as `propolis-server`'s `POST /instance/nmi` handler) deadlocks in the Linux kernel: `KVM_NMI` acquires `vcpu->mutex`, which the vCPU thread holds continuously while parked inside `KVM_RUN` (e.g., `HLT`).
+- **Decision**: `KvmVcpu::inject_nmi()` sets `nmi_pending: AtomicBool` and wakes a running vCPU via `immediate_exit = 1` + `pthread_kill(tid, kick_signal())`. `KvmVcpu::run()` checks and clears `nmi_pending` right after publishing `running_tid` and before entering `KVM_RUN`, invoking `self.fd.nmi()` safely on the vCPU's own thread with zero lock contention.
+
+### D18: 15-Bit Extended Destination ID Encoding in `KvmVm::lapic_msi()`
+- **Context**: With `KVM_CAP_X2APIC_API` (`KVM_X2APIC_API_USE_32BIT_IDS`) active, Linux KVM decodes the 32-bit MSI destination ID as `((address_lo >> 12) & 0xff) | (address_hi & 0xffff_ff00)` and rejects any non-zero bits in `address_hi[7:0]` with `-EINVAL`.
+- **Decision**: When translating legacy 15-bit extended destination IDs (`address_lo[11:5]` with `address_hi == 0`), shift `ext_dest` into `address_hi = ext_dest << 8` and clear bits `[11:5]` from `address_lo`, preserving both standard 8-bit xAPIC MSIs and full 64-bit x2APIC MSIs.
+
+### D19: HPET Migration Snapshot Time-Base Consistency
+- **Context**: `KvmHpet::export()` originally snapshotted `current_counter()` into `HpetV1.count_base` while still exporting the original `self.time_base_ns` from when HPET was enabled. Upon `import()`, `current_counter()` added `(now - time_base_ns)` a second time, doubling accumulated HPET uptime on every migration.
+- **Decision**: When HPET is enabled, `KvmHpet::export()` snapshots both `count_base` and `time_base = now - boot_hrtime` at the same timestamp `now` (`paused_at_ns.unwrap_or_else(host_monotonic_ns)`), keeping HPET continuous and monotonic across migrations.
+
+### D20: PHD Conformance Framework (`phd-tests`) on Linux KVM
+- **Context**: Oxide's PHD conformance framework assumed illumos `libkvm` (`set_vmm_globals`), `pfexec` for spawning/killing `propolis-server` and `gcore`, and `pfexec zfs` for cloning disk images.
+- **Decision**: Keep all illumos behavior under `#[cfg(target_os = "illumos")]`. On Linux (`phd-tests/framework/src/host_api/linux.rs`, `test_vm/server.rs`, `disk/file.rs`), verify `/dev/kvm` accessibility directly, invoke `propolis-server` and `SIGTERM` without `pfexec`, and use direct `std::fs::copy` file-backed disks. All 68 PHD tests compile and register cleanly on Linux.
+
+---
+
+## Conformance Verification Summary
+
+- **Low-level KVM / bhyve-parity conformance** (`lib/propolis/tests/kvm_conformance.rs`, 12/12): triple fault + reinit, NMI vector 2 in 64-bit long mode, unmapped PIO/MMIO all-1s semantics, ROM write protection, full XSAVE/SSE/GPR/MSR preservation across migration, x2APIC self-IPI + xAPIC/15-bit/x2APIC MSI delivery, all-width `rep ins*/outs*` (DF=0 & DF=1), dirty-page + `set_dirty_pages` re-dirty roundtrip, TSC/PMTimer/HPET/RTC monotonicity + pause freeze + time migration, NVMe PCI Identify/Write/Flush/Read DMA, 4-vCPU SMT CPUID + Hyper-V leaves, and 10x pause/resume/reset stress.
+- **Real Linux guest driver conformance** (`lib/propolis/tests/kvm_linux_guest.rs`, 1/1): boots the real host Linux kernel with Propolis's generated ACPI tables (`RSDP`/`XSDT`/`FADT`/`MADT`/`DSDT`) into a static C `/init` inside an in-memory initramfs, verifying 2-vCPU SMP scheduling, `CLOCK_MONOTONIC`/`acpi_pm`/`rtc_cmos`, real Linux `virtio_blk` (`/dev/vda`), real Linux `nvme` (`/dev/nvme0n1` with MSI-X queues), real Linux `AF_VSOCK` (64 KiB round-trip through `poller_linux`), and real ACPI S5 poweroff.
+- **`propolis-server` & live-migration conformance** (`bin/propolis-server/tests/kvm_server_conformance.rs`, 5/5): 4 MiB ROM + state machine + reboot CMOS persistence, HTTP `POST /instance/nmi`, ACPI graceful shutdown (`PWRBTN_STS`), 64-page heavy dirty-RAM live migration across two `propolis-server` instances, and multi-path migration failure/abort recovery + retry.
+- **PHD framework (`phd-runner`)**: 4/4 `phd-framework` unit tests + 7/7 non-OS-image PHD tests (`server_state_machine::*`, `smoke::instance_spec_get_test`, `cpuid::cpuid_instance_spec_round_trip_test`) live on Linux KVM.
+
 ---
 
 ## Implementation Progress
@@ -122,4 +147,4 @@ This is a living document tracking the architectural design, tradeoffs, and impl
 - [x] Step 4: Userspace RTC, PM timer, HPET & KVM in-kernel PIC/IOAPIC/PIT state migration
 - [x] Step 5: Linux `pbind`, `cpuid-utils`, `vsock` epoll poller, and `virtio-tap`
 - [x] Step 6: `propolis-standalone` and `propolis-server` Linux KVM integration
-- [x] Step 7: End-to-end verification (unit tests, real KVM guest boots, SMP, devices, Linux kernel boot, snapshots, server)
+- [x] Step 7: End-to-end & exhaustive conformance verification (KVM parity, real Linux guest drivers, live migration, PHD framework, CI checks)

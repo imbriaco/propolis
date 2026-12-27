@@ -73,23 +73,36 @@ impl PropolisServer {
         let (server_stdout, server_stderr) =
             log_config.output_mode.get_handles(&output_dir, vm_name)?;
 
-        let mut args = vec![server_path.into_string(), "run".to_string()];
+        let mut run_args = vec!["run".to_string()];
 
         if let Some(metrics_addr) = metrics_addr {
-            args.extend_from_slice(&[
+            run_args.extend_from_slice(&[
                 "--metric-addr".to_string(),
                 metrics_addr.to_string(),
             ]);
         }
 
-        args.extend_from_slice(&[
+        run_args.extend_from_slice(&[
             bootrom_path.as_str().to_string(),
             server_addr.to_string(),
             vnc_addr.to_string(),
         ]);
 
-        let mut server_cmd = std::process::Command::new("pfexec");
-        server_cmd.args(args).stdout(server_stdout).stderr(server_stderr);
+        #[cfg(target_os = "illumos")]
+        let mut server_cmd = {
+            let mut cmd = std::process::Command::new("pfexec");
+            cmd.arg(server_path.as_str()).args(run_args);
+            cmd
+        };
+
+        #[cfg(not(target_os = "illumos"))]
+        let mut server_cmd = {
+            let mut cmd = std::process::Command::new(server_path.as_str());
+            cmd.args(run_args);
+            cmd
+        };
+
+        server_cmd.stdout(server_stdout).stderr(server_stderr);
 
         // Gracefully shutting down a Propolis server requires PHD to send an
         // instance stop request to the server before it is actually terminated.
@@ -152,19 +165,49 @@ impl PropolisServer {
         );
         let core_path = self.output_dir.join(core_name);
 
-        std::process::Command::new("pfexec")
-            .args([
-                "gcore".as_ref(),
-                "-o".as_ref(),
-                core_path.as_os_str(),
-                server_proc.id().to_string().as_ref(),
-            ])
-            .spawn()
-            .expect("can try to gcore a process")
-            .wait()
-            .expect("can gcore a propolis-server we spawned");
+        #[cfg(target_os = "illumos")]
+        {
+            std::process::Command::new("pfexec")
+                .args([
+                    "gcore".as_ref(),
+                    "-o".as_ref(),
+                    core_path.as_os_str(),
+                    server_proc.id().to_string().as_ref(),
+                ])
+                .spawn()
+                .expect("can try to gcore a process")
+                .wait()
+                .expect("can gcore a propolis-server we spawned");
 
-        warn!("core written to {}", core_path);
+            warn!("core written to {}", core_path);
+        }
+
+        #[cfg(not(target_os = "illumos"))]
+        {
+            let pid = server_proc.id().to_string();
+            match std::process::Command::new("gcore")
+                .args(["-o".as_ref(), core_path.as_os_str(), pid.as_ref()])
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    warn!("core written to {}", core_path);
+                }
+                Ok(status) => {
+                    warn!(
+                        ?status,
+                        %core_path,
+                        "gcore exited unsuccessfully while collecting core"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        %core_path,
+                        "failed to invoke gcore to collect core"
+                    );
+                }
+            }
+        }
     }
 
     /// Kills this server process if it hasn't been killed already.
@@ -180,12 +223,29 @@ impl PropolisServer {
             "Killing Propolis server process"
         );
 
+        #[cfg(target_os = "illumos")]
         std::process::Command::new("pfexec")
             .args(["kill", &pid.to_string()])
             .spawn()
             .expect("should be able to kill a phd-spawned propolis")
             .wait()
             .expect("kill of phd-spawned propolis was run");
+
+        #[cfg(not(target_os = "illumos"))]
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    warn!(
+                        pid,
+                        %err,
+                        "SIGTERM to propolis-server failed, falling back to SIGKILL"
+                    );
+                    let _ = server.kill();
+                }
+            }
+        }
 
         server
             .wait()

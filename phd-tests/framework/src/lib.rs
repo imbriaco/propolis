@@ -57,6 +57,7 @@ pub mod log_config;
 mod port_allocator;
 mod serial;
 pub mod test_vm;
+#[cfg(target_os = "illumos")]
 pub(crate) mod zfs;
 
 /// A test context for an individual PHD test, containing a `Framework` plus
