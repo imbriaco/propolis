@@ -8,7 +8,11 @@ pub mod packet;
 #[cfg(target_os = "illumos")]
 pub mod poller;
 
-#[cfg(not(target_os = "illumos"))]
+#[cfg(target_os = "linux")]
+#[path = "poller_linux.rs"]
+pub mod poller;
+
+#[cfg(not(any(target_os = "illumos", target_os = "linux")))]
 #[path = "poller_stub.rs"]
 pub mod poller;
 

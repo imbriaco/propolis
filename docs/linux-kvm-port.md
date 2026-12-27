@@ -81,6 +81,6 @@ This is a living document tracking the architectural design, tradeoffs, and impl
 - [ ] Step 2: KVM backend in `lib/propolis/src/vmm/` (hdl, mem, machine, time)
 - [ ] Step 3: KVM backend in `lib/propolis/src/vcpu.rs` & `exits.rs` (execution, regs, CPUID, migration)
 - [ ] Step 4: Userspace RTC, PM timer, HPET & KVM in-kernel PIC/IOAPIC/PIT state migration
-- [ ] Step 5: Linux `pbind` (done), `cpuid-utils`, `vsock` epoll poller, and `virtio-tap`
+- [x] Step 5: Linux `pbind`, `cpuid-utils`, `vsock` epoll poller, and `virtio-tap`
 - [ ] Step 6: `propolis-standalone` and `propolis-server` Linux KVM integration
 - [ ] Step 7: End-to-end verification (unit tests, real KVM guest boots, SMP, devices, snapshots)

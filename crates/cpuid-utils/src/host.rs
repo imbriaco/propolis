@@ -2,6 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+#[cfg(not(target_os = "linux"))]
 use bhyve_api::{VmmCtlFd, VmmFd};
 use propolis_types::{CpuidIdent, CpuidValues, CpuidVendor};
 use thiserror::Error;
@@ -28,11 +29,13 @@ pub enum GetHostCpuidError {
 
 /// A wrapper around a handle to a bhyve VM that can be used to query bhyve's
 /// default CPUID values.
+#[cfg(not(target_os = "linux"))]
 struct Vm {
     vm: bhyve_api::VmmFd,
     bhyve_api_version: u32,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Vm {
     fn new() -> Result<Self, GetHostCpuidError> {
         let name = format!("cpuid-gen-{}", std::process::id());
@@ -89,9 +92,95 @@ impl Vm {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.vm.ioctl_usize(bhyve_api::VM_DESTROY_SELF, 0);
+    }
+}
+
+/// A lookup table populated from KVM's `KVM_GET_SUPPORTED_CPUID` ioctl.
+#[cfg(target_os = "linux")]
+struct KvmCpuid {
+    entries: std::collections::BTreeMap<(u32, Option<u32>), CpuidValues>,
+    brand_string_empty: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl KvmCpuid {
+    fn open() -> Result<Self, GetHostCpuidError> {
+        let kvm = kvm_api::KvmFd::open()?;
+        let raw = kvm.get_supported_cpuid()?;
+        Ok(Self::from_raw(&raw))
+    }
+
+    fn from_raw(raw: &[kvm_api::kvm_cpuid_entry2]) -> Self {
+        let mut entries = std::collections::BTreeMap::new();
+        for entry in raw {
+            // Do not include hypervisor leaves (0x4000_0000..=0x4000_FFFF):
+            // Propolis's enlightenment layer injects its own hypervisor leaves
+            // and requires them not to be present in the base profile.
+            if (0x4000_0000..=0x4000_FFFF).contains(&entry.function) {
+                continue;
+            }
+            let subleaf =
+                if entry.flags & kvm_api::KVM_CPUID_FLAG_SIGNIFCANT_INDEX != 0 {
+                    Some(entry.index)
+                } else {
+                    None
+                };
+            entries.insert(
+                (entry.function, subleaf),
+                CpuidValues {
+                    eax: entry.eax,
+                    ebx: entry.ebx,
+                    ecx: entry.ecx,
+                    edx: entry.edx,
+                },
+            );
+        }
+
+        let brand_string_empty = (0x8000_0002..=0x8000_0004).all(|leaf| {
+            entries.get(&(leaf, None)).copied().unwrap_or_default()
+                == CpuidValues::default()
+        });
+
+        Self { entries, brand_string_empty }
+    }
+
+    fn query(
+        &self,
+        eax: u32,
+        ecx: u32,
+    ) -> Result<CpuidValues, GetHostCpuidError> {
+        let mut val = self
+            .entries
+            .get(&(eax, Some(ecx)))
+            .copied()
+            .or_else(|| {
+                if ecx == 0 {
+                    self.entries.get(&(eax, None)).copied()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        match eax {
+            // Leaf 1 ECX bit 31 indicates execution under a hypervisor.
+            0x1 => {
+                val.ecx |= Leaf1Ecx::HV_GUEST.bits();
+            }
+            // KVM_GET_SUPPORTED_CPUID commonly leaves the processor brand
+            // string zeroed; fall back to host CPUID so SMBIOS proc_version
+            // gets a meaningful processor name.
+            0x8000_0002..=0x8000_0004 if self.brand_string_empty => {
+                val = query(CpuidIdent::leaf(eax));
+            }
+            _ => {}
+        }
+
+        Ok(val)
     }
 }
 
@@ -313,13 +402,21 @@ pub fn query_complete(
 ) -> Result<CpuidSet, GetHostCpuidError> {
     let query: Box<dyn Fn(u32, u32) -> Result<_, _>> = match source {
         CpuidSource::BhyveDefault => {
-            let vm = Vm::new()?;
-            if vm.api_version() >= bhyve_api::ApiVersion::V20 {
-                // Configure the query vCPU to advertise x2APIC support so VMs
-                // without a specific CPUID profile also get x2APIC.
-                vm.allow_x2apic()?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let vm = Vm::new()?;
+                if vm.api_version() >= bhyve_api::ApiVersion::V20 {
+                    // Configure the query vCPU to advertise x2APIC support so
+                    // VMs without a specific CPUID profile also get x2APIC.
+                    vm.allow_x2apic()?;
+                }
+                Box::new(move |eax, ecx| vm.query(eax, ecx))
             }
-            Box::new(move |eax, ecx| vm.query(eax, ecx))
+            #[cfg(target_os = "linux")]
+            {
+                let kvm_cpuid = KvmCpuid::open()?;
+                Box::new(move |eax, ecx| kvm_cpuid.query(eax, ecx))
+            }
         }
         CpuidSource::HostCpu => {
             Box::new(|eax, ecx| Ok(query(CpuidIdent::subleaf(eax, ecx))))
@@ -327,4 +424,208 @@ pub fn query_complete(
     };
 
     collect_cpuid(&query)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod test {
+    use super::*;
+    use crate::bits::HYPERVISOR_BASE_LEAF;
+
+    fn assert_no_hypervisor_leaves(set: &CpuidSet) {
+        assert!(!set.contains_leaf(HYPERVISOR_BASE_LEAF));
+        for (ident, _) in set.iter() {
+            assert!(
+                !(0x4000_0000..=0x4000_FFFF).contains(&ident.leaf),
+                "unexpected hypervisor leaf in base profile: {ident:?}"
+            );
+        }
+    }
+
+    fn assert_valid_xsave_subleaves(set: &CpuidSet) {
+        let leaf1 = set.get(CpuidIdent::leaf(1)).expect("leaf 1 present");
+        let xsave = Leaf1Ecx::from_bits_retain(leaf1.ecx)
+            .contains(Leaf1Ecx::XSAVE);
+        if !xsave {
+            return;
+        }
+
+        let sub0 = set
+            .get(CpuidIdent::subleaf(0xD, 0))
+            .expect("leaf 0xD subleaf 0 present when XSAVE supported");
+        let sub1 = set
+            .get(CpuidIdent::subleaf(0xD, 1))
+            .expect("leaf 0xD subleaf 1 present when XSAVE supported");
+        assert_ne!(sub0.eax, 0, "xcr0 supported mask should be non-zero");
+
+        let xcr0_bits = u64::from(sub0.eax) | (u64::from(sub0.edx) << 32);
+        let xss_bits = u64::from(sub1.ecx) | (u64::from(sub1.edx) << 32);
+        let all_bits = xcr0_bits | xss_bits;
+        for ecx in 2..64 {
+            let present = set.get(CpuidIdent::subleaf(0xD, ecx)).is_some();
+            assert_eq!(
+                present,
+                (all_bits & (1 << ecx)) != 0,
+                "leaf 0xD subleaf {ecx} presence mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn query_complete_host_cpu() {
+        let set = query_complete(CpuidSource::HostCpu)
+            .expect("HostCpu query_complete should succeed");
+
+        let leaf0 = set.get(CpuidIdent::leaf(0)).expect("leaf 0 present");
+        assert!(leaf0.eax > 0, "max standard leaf should be non-zero");
+        assert_eq!(
+            CpuidVendor::try_from(*leaf0).expect("recognized vendor"),
+            set.vendor()
+        );
+
+        let leaf1 = set.get(CpuidIdent::leaf(1)).expect("leaf 1 present");
+        assert_ne!(leaf1.eax, 0, "leaf 1 family/model/stepping non-zero");
+
+        assert_no_hypervisor_leaves(&set);
+        assert_valid_xsave_subleaves(&set);
+    }
+
+    #[test]
+    fn query_complete_bhyve_default_via_kvm() {
+        let host_set = query_complete(CpuidSource::HostCpu)
+            .expect("HostCpu query_complete should succeed");
+        let set = query_complete(CpuidSource::BhyveDefault)
+            .expect("BhyveDefault (KVM) query_complete should succeed");
+
+        let leaf0 = set.get(CpuidIdent::leaf(0)).expect("leaf 0 present");
+        assert!(leaf0.eax > 0, "max standard leaf should be non-zero");
+        assert_eq!(
+            CpuidVendor::try_from(*leaf0).expect("recognized vendor"),
+            set.vendor()
+        );
+        assert_eq!(set.vendor(), host_set.vendor());
+
+        let leaf1 = set.get(CpuidIdent::leaf(1)).expect("leaf 1 present");
+        assert_ne!(leaf1.eax, 0, "leaf 1 family/model/stepping non-zero");
+        assert!(
+            Leaf1Ecx::from_bits_retain(leaf1.ecx).contains(Leaf1Ecx::HV_GUEST),
+            "leaf 1 ECX bit 31 (HV_GUEST) should be set"
+        );
+
+        // Ensure no hypervisor leaves (0x4000_xxxx) leak from KVM.
+        assert_no_hypervisor_leaves(&set);
+
+        // Verify valid XSAVE subleaves.
+        assert_valid_xsave_subleaves(&set);
+
+        // Verify PQM/PQE bits are masked off leaf 7 subleaf 0.
+        if let Some(leaf7) = set.get(CpuidIdent::subleaf(7, 0)) {
+            let masked = Leaf7Sub0Ebx::PQM | Leaf7Sub0Ebx::PQE;
+            assert_eq!(leaf7.ebx & masked.bits(), 0);
+        }
+
+        // Verify extended base leaf and brand string leaves.
+        let ext0 = set
+            .get(CpuidIdent::leaf(EXTENDED_BASE_LEAF))
+            .expect("leaf 0x8000_0000 present");
+        assert!(ext0.eax >= 0x8000_0004);
+        let brand_non_empty = (0x8000_0002..=0x8000_0004).any(|leaf| {
+            set.get(CpuidIdent::leaf(leaf)).copied().unwrap_or_default()
+                != CpuidValues::default()
+        });
+        let host_brand_non_empty = (0x8000_0002..=0x8000_0004).any(|leaf| {
+            host_set.get(CpuidIdent::leaf(leaf)).copied().unwrap_or_default()
+                != CpuidValues::default()
+        });
+        assert_eq!(brand_non_empty, host_brand_non_empty);
+    }
+
+    #[test]
+    fn kvm_cpuid_filters_hypervisor_and_handles_brand_string() {
+        let host_leaf0 = query(CpuidIdent::leaf(0));
+        let raw = vec![
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0,
+                eax: 1,
+                ebx: host_leaf0.ebx,
+                ecx: host_leaf0.ecx,
+                edx: host_leaf0.edx,
+                ..Default::default()
+            },
+            kvm_api::kvm_cpuid_entry2 {
+                function: 1,
+                eax: 0x0001_0203,
+                ecx: 0, // HV_GUEST intentionally clear
+                ..Default::default()
+            },
+            // Hypervisor leaves that must be filtered out.
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0x4000_0000,
+                eax: 0x4000_0001,
+                ebx: 0x4b4d_564b,
+                ecx: 0x564b_4d56,
+                edx: 0x0000_004d,
+                ..Default::default()
+            },
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0x4000_0001,
+                eax: 0x0100_0001,
+                ..Default::default()
+            },
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0x8000_0000,
+                eax: 0x8000_0004,
+                ebx: host_leaf0.ebx,
+                ecx: host_leaf0.ecx,
+                edx: host_leaf0.edx,
+                ..Default::default()
+            },
+            // Brand string leaves left zero by KVM -> should fall back to host.
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0x8000_0002,
+                ..Default::default()
+            },
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0x8000_0003,
+                ..Default::default()
+            },
+            kvm_api::kvm_cpuid_entry2 {
+                function: 0x8000_0004,
+                ..Default::default()
+            },
+        ];
+
+        let kvm_cpuid = KvmCpuid::from_raw(&raw);
+        assert_eq!(
+            kvm_cpuid.query(0x4000_0000, 0).unwrap(),
+            CpuidValues::default()
+        );
+        let set = collect_cpuid(&|eax, ecx| kvm_cpuid.query(eax, ecx))
+            .expect("collect_cpuid should succeed");
+
+        assert_no_hypervisor_leaves(&set);
+        let leaf1 = set.get(CpuidIdent::leaf(1)).expect("leaf 1 present");
+        assert!(
+            Leaf1Ecx::from_bits_retain(leaf1.ecx).contains(Leaf1Ecx::HV_GUEST)
+        );
+        for leaf in 0x8000_0002..=0x8000_0004 {
+            assert_eq!(
+                set.get(CpuidIdent::leaf(leaf)).copied(),
+                Some(query(CpuidIdent::leaf(leaf)))
+            );
+        }
+
+        // If KVM provides a non-zero brand string, preserve it verbatim
+        // (including trailing zero leaves for short brand strings).
+        let mut raw_custom_brand = raw;
+        raw_custom_brand[5].eax = 0x5445_5354; // "TEST"
+        let kvm_cpuid_custom = KvmCpuid::from_raw(&raw_custom_brand);
+        assert_eq!(
+            kvm_cpuid_custom.query(0x8000_0002, 0).unwrap().eax,
+            0x5445_5354
+        );
+        assert_eq!(
+            kvm_cpuid_custom.query(0x8000_0004, 0).unwrap(),
+            CpuidValues::default()
+        );
+    }
 }
