@@ -25,14 +25,14 @@ This is a living document tracking the architectural design, tradeoffs, and impl
   - *Pros*: Zero new external crate dependencies; exact control over ioctls we need (including `KVM_CAP_X86_USER_SPACE_MSR`, `KVM_X86_SET_MSR_FILTER`, `KVM_CLEAR_DIRTY_LOG`, `KVM_GET_SREGS2`, `KVM_SIGNAL_MSI`, `KVM_CAP_X2APIC_API`); clean MPL-2.0 ownership; mirrors `crates/bhyve-api` layout.
   - *Cons*: We maintain the x86_64 ABI struct definitions ourselves. Mitigated by unit tests verifying struct sizes/layouts and live `/dev/kvm` tests.
 
-### D2: Guest Physical Memory via `memfd_create` + Dual `mmap`
+### D2: Guest Physical Memory (2 MiB THP Anonymous DRAM + `memfd` Dual-`mmap` ROM)
 - **Context**: In bhyve, the kernel allocates memsegs (`VM_ALLOC_MEMSEG`) and maps them into the VM; userspace calls `mmap()` on `/dev/vmm/<name>` twice: once at GPA with guest protections (`map_guest`, e.g., `PROT_READ` for ROM) and once at `devmem_offset` with `PROT_READ | PROT_WRITE` (`map_seg`, used by `populate_rom` and `direct_writable_region_by_name`).
-- **Decision**: On Linux, back each memory segment with an anonymous `memfd_create(MFD_CLOEXEC)` fd sized with `ftruncate()`. `mmap` it twice:
-  - `map_seg`: `MAP_SHARED` with `PROT_READ | PROT_WRITE` (passed as `userspace_addr` to `KVM_SET_USER_MEMORY_REGION`).
-  - `map_guest`: `MAP_SHARED` with `prot.intersection(Prot::RW)` (`PROT_READ` for ROM, `PROT_READ | PROT_WRITE` for DRAM).
+- **Decision**:
+  - **DRAM regions**: Backed by a single 2 MiB-aligned `MAP_PRIVATE | MAP_ANONYMOUS` mapping with `madvise(MADV_HUGEPAGE)` shared between `map_guest` and `map_seg`. This lets KVM back guest RAM with 2 MiB NPT/EPT Transparent Huge Pages (`AnonHugePages`), cutting cold Linux boot time in half (`491 ms -> 259 ms`), lowering `VmRSS`, and boosting guest memory/network throughput across the board.
+  - **ROM regions**: Backed by an anonymous `memfd_create(MFD_CLOEXEC)` fd mapped twice (`map_seg` RW for `populate_rom` + `KVM_MEM_READONLY` memslot, and `map_guest` RO for guest-protection invariants).
 - **Tradeoffs**:
-  - *Pros*: Preserves Propolis's exact `Mapping`/`SubMapping` protection invariants and dual-mapping model with zero compromises; ROM is read-only to both the guest (`KVM_MEM_READONLY`) and `map_guest` while remaining writable during setup via `map_seg`; anonymous RAM leaves no temp files on disk.
-  - *Cons*: Slightly higher virtual address space usage (2x VMA mappings per segment, sharing the exact same physical pages). Negligible on 64-bit hosts.
+  - *Pros*: Preserves Propolis's exact `Mapping`/`SubMapping` protection invariants for ROM while giving DRAM native 2 MiB THP performance without requiring `/sys/kernel/mm/transparent_hugepage/shmem_enabled` or double-counting VMA RSS; zero temp files on disk.
+  - *Cons*: Slightly more virtual address reservation during 2 MiB alignment (`size + 2 MiB`, with prefix/suffix immediately `munmap`ped). Negligible on 64-bit hosts.
 
 ### D3: KVM TSS & Identity Map Address Placement
 - **Context**: Intel VT-x requires `KVM_SET_TSS_ADDR` (3 pages) and `KVM_SET_IDENTITY_MAP_ADDR` (1 page) in a GPA range not occupied by RAM, ROM, or active MMIO.
@@ -145,21 +145,21 @@ Measured on Linux `7.3.6-17-omarchy` (`x86_64`, AMD Zen 5) with identical guest 
 
 | Metric | Propolis KVM | Cloud-HV v55 | Ratio (Prop/CH) | Notes |
 |---|---:|---:|---:|---|
-| Cold boot to `/init` | 491.2 ms | 232.8 ms | 2.11x | Propolis defaults to `Bhyve` CPUID (PIT TSC cal); CH exposes `KVM` PV clock/EOI/spinlocks |
-| Host `VmRSS` | 213.5 MiB | 180.1 MiB | 1.19x | — |
-| Guest CPU compute | 59.37 ms | 59.28 ms | 1.00x | Native KVM parity |
-| `CPUID` VM-exit | 1,297 ns | 1,318 ns | 0.98x | Parity |
-| Userspace PIO (`0x3fd` UART LSR) | 4,332 ns | 5,742 ns | 0.75x | **Propolis 25% faster** |
-| `virtio-blk` Seq Write (1 MiB) | 5,734 MiB/s | 4,811 MiB/s | 1.19x | **Propolis 19% faster** |
-| `virtio-blk` Seq Read (1 MiB) | 8,105 MiB/s | 5,427 MiB/s | 1.49x | **Propolis 49% faster** |
-| `virtio-blk` 4K Rand Read QD=1 | 38.3k IOPS (26.1 µs) | 46.9k IOPS (21.3 µs) | 0.82x | Propolis `FileBackend` threadpool vs CH `io_uring` |
-| `virtio-blk` 4K Rand Write QD=1 | 37.3k IOPS (26.8 µs) | 46.6k IOPS (21.5 µs) | 0.80x | Same |
-| `virtio-blk` 4K Rand Read 4T | 75.8k IOPS | 125.3k IOPS | 0.61x | Same (`io_uring` concurrency advantage) |
-| `virtio-blk` 4K Rand Write 4T | 73.5k IOPS | 129.2k IOPS | 0.57x | Same |
-| `virtio-net` TCP RTT p50 / p99 | 31.1 / 48.2 µs | 21.0 / 31.2 µs | 1.48x | CH uses in-kernel `KVM_IOEVENTFD`; Propolis wakes TX via userspace kick + `eventfd` |
-| `virtio-net` TCP Bulk TX (256 MiB) | **15.06 Gbps** | 7.97 Gbps | **1.89x** | **Propolis 89% faster** |
-| `virtio-net` TCP Bulk RX (256 MiB) | **41.97 Gbps** | 13.02 Gbps | **3.22x** | **Propolis 3.22x faster** |
-| `virtio-net` UDP 64B TX rate | 225.3 Kpps | 245.7 Kpps | 0.92x | Up 3.36x from 67.0 Kpps via async TX worker |
+| Cold boot to `/init` | **259.6 ms** | 238.8 ms | 1.09x | Cut from 491 ms via 2 MiB THP DRAM; remaining ~20 ms is `Bhyve` PIT TSC cal vs CH `kvm-clock` |
+| Host `VmRSS` | 196.9 MiB | 180.1 MiB | 1.09x | Down from 213.5 MiB by eliminating DRAM double-mapping |
+| Guest CPU compute | 59.44 ms | 60.08 ms | 0.99x | Native KVM parity |
+| `CPUID` VM-exit | 1,290 ns | 1,311 ns | 0.98x | Parity |
+| Userspace PIO (`0x3fd` UART LSR) | **4,361 ns** | 5,703 ns | **0.76x** | **Propolis 24% faster** |
+| `virtio-blk` Seq Write (1 MiB) | **5,826 MiB/s** | 4,372 MiB/s | **1.33x** | **Propolis 33% faster** |
+| `virtio-blk` Seq Read (1 MiB) | **8,041 MiB/s** | 5,554 MiB/s | **1.45x** | **Propolis 45% faster** |
+| `virtio-blk` 4K Rand Read QD=1 | 38.7k IOPS (25.8 µs) | 39.8k IOPS (25.1 µs) | 0.97x | Parity |
+| `virtio-blk` 4K Rand Write QD=1 | 38.9k IOPS (25.7 µs) | 38.9k IOPS (25.7 µs) | 1.00x | Parity |
+| `virtio-blk` 4K Rand Read 4T | 76.0k IOPS | 122.0k IOPS | 0.62x | Propolis `FileBackend` threadpool vs CH `io_uring` |
+| `virtio-blk` 4K Rand Write 4T | 75.3k IOPS | 97.4k IOPS | 0.77x | Same |
+| `virtio-net` TCP RTT p50 / p99 | 28.3 / 42.8 µs | 24.2 / 35.2 µs | 1.17x | CH uses in-kernel `KVM_IOEVENTFD`; Propolis wakes TX via userspace kick + `eventfd` |
+| `virtio-net` TCP Bulk TX (256 MiB) | **17.72 Gbps** | 7.43 Gbps | **2.38x** | **Propolis 2.38x faster** |
+| `virtio-net` TCP Bulk RX (256 MiB) | **44.98 Gbps** | 14.38 Gbps | **3.13x** | **Propolis 3.13x faster** |
+| `virtio-net` UDP 64B TX rate | **263.8 Kpps** | 251.1 Kpps | **1.05x** | **Propolis 5% faster** (up 3.94x from 67.0 Kpps) |
 
 ---
 

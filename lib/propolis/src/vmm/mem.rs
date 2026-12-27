@@ -221,8 +221,14 @@ impl PhysMap {
         Ok((segid, map_guest, map_seg))
     }
 
-    /// Allocate a backing memfd on Linux, map it twice (guest-protected and
-    /// full R/W segment), and register the KVM memory slot.
+    /// Allocate backing memory on Linux and register the KVM memory slot.
+    ///
+    /// - DRAM regions use a single 2 MiB-aligned `MAP_PRIVATE | MAP_ANONYMOUS`
+    ///   mapping with `MADV_HUGEPAGE` so KVM maps guest RAM with 2 MiB
+    ///   NPT/EPT huge pages and avoids double-counting VMA RSS.
+    /// - ROM regions use a `memfd_create` backing mapped twice (`Prot::RW` for
+    ///   host `populate_rom` and `Prot::READ | Prot::EXEC` for guest access)
+    ///   and registered with `KVM_MEM_READONLY`.
     #[cfg(target_os = "linux")]
     fn seg_create_map(
         &mut self,
@@ -231,12 +237,24 @@ impl PhysMap {
         rom_name: Option<&str>,
     ) -> Result<(i32, Arc<Mapping>, Arc<Mapping>)> {
         let is_rom = rom_name.is_some();
-        let prot = if is_rom { Prot::READ | Prot::EXEC } else { Prot::ALL };
-        let memfd_name = rom_name.unwrap_or("propolis-ram");
-        let memfd = super::kvm::create_memfd(memfd_name, size)?;
-
-        let map_seg = Mapping::from_fd(size, Prot::RW, memfd.as_raw_fd(), 0)?;
-        let map_guest = Mapping::from_fd(size, prot, memfd.as_raw_fd(), 0)?;
+        let (map_guest, map_seg) = if is_rom {
+            let memfd = super::kvm::create_memfd(
+                rom_name.unwrap_or("propolis-rom"),
+                size,
+            )?;
+            let map_seg =
+                Mapping::from_fd(size, Prot::RW, memfd.as_raw_fd(), 0)?;
+            let map_guest = Mapping::from_fd(
+                size,
+                Prot::READ | Prot::EXEC,
+                memfd.as_raw_fd(),
+                0,
+            )?;
+            (map_guest, map_seg)
+        } else {
+            let map = Mapping::new_anonymous_linux(size, Prot::ALL)?;
+            (Arc::clone(&map), map)
+        };
 
         let segid = self.next_segid;
         let userspace_addr = map_seg.base_addr();
@@ -431,6 +449,89 @@ impl Mapping {
         let ptr = NonNull::new(ptr as *mut u8)
             .expect("mmap() result should be non-NULL");
 
+        Ok(Arc::new(Self { ptr, len: size, prot }))
+    }
+
+    /// Allocate a 2 MiB-aligned anonymous mapping with `MADV_HUGEPAGE` on
+    /// Linux so KVM can back guest RAM with 2 MiB transparent huge pages.
+    #[cfg(target_os = "linux")]
+    fn new_anonymous_linux(size: usize, prot: Prot) -> Result<Arc<Self>> {
+        const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+        let mmap_prot = prot.intersection(Prot::RW).bits().into();
+
+        let ptr = if size >= HUGE_PAGE_SIZE {
+            // Reserve `size + HUGE_PAGE_SIZE`, map into the 2 MiB-aligned
+            // interior with MAP_FIXED, and unmap the unaligned prefix/suffix.
+            let reserve_len =
+                size.checked_add(HUGE_PAGE_SIZE).ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidInput, "mapping size overflow")
+                })?;
+            let raw = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    reserve_len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(Error::last_os_error());
+            }
+            let raw_addr = raw as usize;
+            let aligned_addr =
+                (raw_addr + HUGE_PAGE_SIZE - 1) & !(HUGE_PAGE_SIZE - 1);
+            let prefix = aligned_addr - raw_addr;
+            let suffix_addr = aligned_addr + size;
+            let suffix = (raw_addr + reserve_len) - suffix_addr;
+
+            let mapped = unsafe {
+                libc::mmap(
+                    aligned_addr as *mut libc::c_void,
+                    size,
+                    mmap_prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                let err = Error::last_os_error();
+                unsafe {
+                    libc::munmap(raw, reserve_len);
+                }
+                return Err(err);
+            }
+            unsafe {
+                if prefix > 0 {
+                    libc::munmap(raw, prefix);
+                }
+                if suffix > 0 {
+                    libc::munmap(suffix_addr as *mut libc::c_void, suffix);
+                }
+                let _ = libc::madvise(mapped, size, libc::MADV_HUGEPAGE);
+            }
+            mapped
+        } else {
+            let mapped = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    size,
+                    mmap_prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(Error::last_os_error());
+            }
+            mapped
+        };
+
+        let ptr = NonNull::new(ptr as *mut u8)
+            .expect("mmap() result should be non-NULL");
         Ok(Arc::new(Self { ptr, len: size, prot }))
     }
 

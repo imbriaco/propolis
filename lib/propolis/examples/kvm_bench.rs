@@ -16,9 +16,9 @@ mod linux {
     use std::io::{self, Write};
     use std::num::{NonZeroU16, NonZeroUsize};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::{anyhow, bail, Context, Result};
     use propolis::block::{self, Backend};
@@ -72,6 +72,7 @@ mod linux {
         mac: [u8; 6],
         queue_size: u16,
         serial_out: Option<PathBuf>,
+        timing: bool,
     }
 
     fn print_usage() {
@@ -123,6 +124,7 @@ mod linux {
         let mut mac = DEFAULT_MAC;
         let mut queue_size = DEFAULT_QUEUE_SIZE;
         let mut serial_out: Option<PathBuf> = None;
+        let mut timing = false;
 
         let mut iter = std::env::args().skip(1);
         while let Some(arg) = iter.next() {
@@ -197,6 +199,9 @@ mod linux {
                         flag, inline_val, &mut iter,
                     )?));
                 }
+                "--timing" => {
+                    timing = true;
+                }
                 other => {
                     bail!("unknown argument `{other}` (use --help for usage)");
                 }
@@ -225,6 +230,7 @@ mod linux {
             mac,
             queue_size,
             serial_out,
+            timing,
         }))
     }
 
@@ -507,7 +513,21 @@ mod linux {
         Ok(())
     }
 
-    fn run_vcpu_loop(vcpu: Arc<Vcpu>, stop: Arc<StopSignal>) {
+    #[derive(Default)]
+    struct ExitStats {
+        pio: AtomicU64,
+        mmio: AtomicU64,
+        rdmsr: AtomicU64,
+        wrmsr: AtomicU64,
+        bogus: AtomicU64,
+        other: AtomicU64,
+    }
+
+    fn run_vcpu_loop(
+        vcpu: Arc<Vcpu>,
+        stop: Arc<StopSignal>,
+        stats: Arc<ExitStats>,
+    ) {
         let mut entry = VmEntry::Run;
         while !stop.is_stopped() {
             let exit = match vcpu.run(&entry, false) {
@@ -520,6 +540,27 @@ mod linux {
                     break;
                 }
             };
+
+            match &exit.kind {
+                VmExitKind::Inout(_) => {
+                    stats.pio.fetch_add(1, Ordering::Relaxed);
+                }
+                VmExitKind::Mmio(_) => {
+                    stats.mmio.fetch_add(1, Ordering::Relaxed);
+                }
+                VmExitKind::Rdmsr(_) => {
+                    stats.rdmsr.fetch_add(1, Ordering::Relaxed);
+                }
+                VmExitKind::Wrmsr(_, _) => {
+                    stats.wrmsr.fetch_add(1, Ordering::Relaxed);
+                }
+                VmExitKind::Bogus => {
+                    stats.bogus.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    stats.other.fetch_add(1, Ordering::Relaxed);
+                }
+            }
 
             if let VmExitKind::Suspended(detail) = exit.kind {
                 match detail.kind {
@@ -605,6 +646,16 @@ mod linux {
             0x37ff_ffff
         };
 
+        let t0 = Instant::now();
+        let mark = |label: &str| {
+            if args.timing {
+                eprintln!(
+                    "[timing {:6.1}ms] {label}",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        };
+
         let initrd = match &args.initramfs {
             Some(path) => Some(std::fs::read(path).with_context(|| {
                 format!("failed to read initramfs {}", path.display())
@@ -666,6 +717,7 @@ mod linux {
             )?
             .finalize()
             .context("failed to finalize KVM machine")?;
+        mark("machine finalize");
 
         // Chipset: I440FX host bridge + PIIX3 LPC & PM.
         let stop = StopSignal::new();
@@ -928,6 +980,7 @@ mod linux {
             );
         }
         write_ram(&machine, KERNEL_LOAD_ADDR, payload)?;
+        mark("write_ram kernel");
 
         // Load optional initramfs near the top of lowmem (page-aligned below
         // ACPI tables and `initrd_addr_max`), safely above kernel `pref_address
@@ -1039,22 +1092,36 @@ mod linux {
             ZERO_PAGE_ADDR,
             GDT_ADDR,
         )?;
+        mark("vcpus ready, entering KVM_RUN");
 
         // Run all vCPU threads concurrently until shutdown.
         let vcpus: Vec<Arc<Vcpu>> =
             machine.vcpus().into_iter().cloned().collect();
+        let exit_stats = Arc::new(ExitStats::default());
         let mut vcpu_threads = Vec::with_capacity(vcpus.len());
         for vcpu in vcpus.iter().cloned() {
             let stop_c = stop.clone();
+            let stats_c = exit_stats.clone();
             let name = format!("vcpu-{}", vcpu.id);
             let handle = std::thread::Builder::new()
                 .name(name)
-                .spawn(move || run_vcpu_loop(vcpu, stop_c))
+                .spawn(move || run_vcpu_loop(vcpu, stop_c, stats_c))
                 .context("failed to spawn vCPU thread")?;
             vcpu_threads.push(handle);
         }
 
         stop.wait();
+        if args.timing {
+            eprintln!(
+                "[exits] pio={} mmio={} rdmsr={} wrmsr={} bogus={} other={}",
+                exit_stats.pio.load(Ordering::Relaxed),
+                exit_stats.mmio.load(Ordering::Relaxed),
+                exit_stats.rdmsr.load(Ordering::Relaxed),
+                exit_stats.wrmsr.load(Ordering::Relaxed),
+                exit_stats.bogus.load(Ordering::Relaxed),
+                exit_stats.other.load(Ordering::Relaxed),
+            );
+        }
         for vcpu in &vcpus {
             let _ = vcpu.barrier();
         }
